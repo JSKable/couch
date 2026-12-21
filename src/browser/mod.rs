@@ -24,7 +24,7 @@ use state::{Cmd, Mode, State};
 use std::{io::{BufRead, Write}, time::{Duration, Instant}};
 use tao::{
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    event_loop::{ControlFlow, DeviceEventFilter, EventLoopBuilder, EventLoopProxy},
     window::{Fullscreen, WindowBuilder},
 };
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
@@ -137,6 +137,9 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
         },
     };
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    // While a program listens for raw input, Windows does not call its keyboard hook,
+    // which windows.rs relies on.
+    event_loop.set_device_event_filter(DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
     let mut wb = WindowBuilder::new().with_title("Couch Browser").with_decorations(false).with_background_color((11, 14, 20, 255));
     wb = if std::env::var_os("COUCH_WINDOWED").is_some() {
