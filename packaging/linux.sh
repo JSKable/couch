@@ -16,6 +16,7 @@ Section: games
 Priority: optional
 Depends: libwebkit2gtk-4.1-0, libudev1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1
 Recommends: mesa-vulkan-drivers
+Suggests: google-chrome-stable, waydroid
 Description: Fullscreen game launcher for the TV
  Steam, Epic Games and GOG in one place, with a web browser.
  Works with a TV remote or a game controller.

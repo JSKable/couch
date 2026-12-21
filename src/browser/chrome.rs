@@ -491,6 +491,10 @@ impl App {
             FromPage::Page((title, url)) => {
                 if let Some(p) = self.at(session) {
                     (p.title, p.url) = (title, url);
+                    // Trackers and adverts can keep "loading" for much longer than the page.
+                    if std::mem::take(&mut p.loading) {
+                        self.show_bar();
+                    }
                 }
                 return false;
             }

@@ -42,7 +42,7 @@
   let seen = '';
   const about = () => { const m = [document.title, location.href]; if (seen !== m.join()) { seen = m.join(); say({ page: m }) } };
   addEventListener('DOMContentLoaded', about);
-  setInterval(about, 1000);
+  setInterval(() => { if (document.readyState !== 'loading') about() }, 1000);
   // A pop-up can put its real page into a blank window without running this script again.
   const watch = setInterval(() => { if (globalThis.couchDoc !== document) { clearInterval(watch); main() } }, 200);
 
