@@ -1,0 +1,17 @@
+/* Used in Couch's own web view and inside pages in Chrome, so nothing here relies on the page.
+   --u is one line of a 1080-line screen. */
+.bar,.kb{box-sizing:border-box;color:#f2f5f9;background:#0b0e14;font-family:"Segoe UI",system-ui,sans-serif;font-weight:400;line-height:1.25;letter-spacing:normal;user-select:none;cursor:default}
+.bar *,.kb *{box-sizing:border-box}
+.bar{height:calc(76*var(--u));display:flex;align-items:center;padding:0 calc(30*var(--u));gap:calc(12*var(--u));font-size:calc(22*var(--u))}
+.info{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a3adbd}
+.info b{color:#f2f5f9;font-weight:600;margin-right:calc(14*var(--u))}
+.i{padding:calc(9*var(--u)) calc(18*var(--u));border-radius:calc(90*var(--u));background:#232a37;white-space:nowrap}
+.bar .on,.kb .on{background:#f2f5f9;color:#0b0e14;font-weight:700}
+.hint{color:#a3adbd;white-space:nowrap}
+.hint i{font-style:normal;font-weight:700;background:#232a37;color:#f2f5f9;border-radius:calc(90*var(--u));padding:calc(4*var(--u)) calc(11*var(--u));margin:0 calc(6*var(--u)) 0 calc(18*var(--u))}
+.kb{display:flex;flex-direction:column;align-items:center;gap:calc(10*var(--u));padding:calc(4*var(--u)) 0 calc(20*var(--u))}
+.r{display:flex;gap:calc(10*var(--u));width:calc(1010*var(--u))}
+.k{height:calc(68*var(--u));border-radius:calc(10*var(--u));background:#232a37;font-size:calc(30*var(--u));display:flex;align-items:center;justify-content:center}
+.k.w{font-size:calc(23*var(--u))}
+.k.lit{background:#35506e}
+.addr{flex:1;min-width:0;height:calc(56*var(--u));border:calc(2*var(--u)) solid #5ab0ff;border-radius:calc(10*var(--u));display:flex;align-items:center;padding:0 calc(20*var(--u));font-size:calc(28*var(--u));overflow:hidden;white-space:nowrap}

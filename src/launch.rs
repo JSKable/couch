@@ -4,7 +4,7 @@ use crate::data::{Exec, Game, Store};
 use anyhow::{Context, Result, bail};
 use std::process::{Command, Stdio};
 
-fn spawn(program: &str, args: &[String], dir: Option<&str>) -> Result<()> {
+pub fn spawn(program: &str, args: &[String], dir: Option<&str>) -> Result<()> {
     let mut c = Command::new(program);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(d) = dir.filter(|d| !d.is_empty()) {
@@ -52,13 +52,22 @@ fn client_url(g: &Game, install: bool) -> Result<String> {
     })
 }
 
+/// Opens a file or address with the program Windows has set for it.
+#[cfg(windows)]
+pub fn open(what: &str) -> Result<()> {
+    use windows::{Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}, core::{HSTRING, w}};
+    let what = HSTRING::from(what);
+    // SAFETY: both strings are valid and null-terminated for the length of the call.
+    let r = unsafe { ShellExecuteW(None, w!("open"), &what, None, None, SW_SHOWNORMAL) };
+    if r.0 as usize <= 32 {
+        bail!("nothing could open it");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn start(g: &Game, install: bool) -> Result<()> {
-    use windows::{Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}, core::{HSTRING, w}};
-    let url = HSTRING::from(client_url(g, install)?);
-    // SAFETY: both strings are valid and null-terminated for the length of the call.
-    let r = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
-    if r.0 as usize <= 32 {
+    if open(&client_url(g, install)?).is_err() {
         bail!("{} does not seem to be installed on this PC", match g.store {
             Store::Steam => "Steam",
             Store::Epic => "The Epic Games Launcher",
@@ -69,12 +78,12 @@ fn start(g: &Game, install: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn on_path(name: &str) -> bool {
+pub fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 #[cfg(not(windows))]
-fn flatpak(id: &str) -> bool {
+pub fn flatpak(id: &str) -> bool {
     let user = dirs::data_dir().unwrap_or_default().join("flatpak/app").join(id);
     user.exists() || std::path::Path::new("/var/lib/flatpak/app").join(id).exists()
 }

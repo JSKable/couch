@@ -1,0 +1,23 @@
+<!doctype html><title>Protected video</title><body style="margin:0;background:#234;color:#fff;font:24px sans-serif"><video id=v muted autoplay style="width:100%;height:80vh"></video>
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js"></script>
+<script>
+const log = t => { document.body.append(t + ' | '); fetch('/log?' + encodeURIComponent(t)) };
+addEventListener('keydown', e => log('key ' + e.key + ' trusted=' + e.isTrusted));
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const ask = system => navigator.requestMediaKeySystemAccess(system, [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"', robustness: system.includes('widevine') ? 'SW_SECURE_CRYPTO' : '' }] }]).then(() => true, () => false);
+(async () => {
+  log('playready ' + await ask('com.microsoft.playready'));
+  // A new profile may have to download Widevine first.
+  let ok = false;
+  for (let i = 0; i < 30 && !(ok = await ask('com.widevine.alpha')); i++) await wait(2000);
+  log('widevine ' + ok);
+  if (!ok) return;
+  // Shaka's public test film and licence server.
+  const p = new shaka.Player();
+  await p.attach(v);
+  p.configure({ drm: { servers: { 'com.widevine.alpha': 'https://cwip-shaka-proxy.appspot.com/no_auth' } } });
+  try { await p.load('https://storage.googleapis.com/shaka-demo-assets/sintel-widevine/dash.mpd') } catch (e) { return log('load failed ' + e.code) }
+  while (v.currentTime < 2) await wait(300);
+  log('protected video plays, encrypted=' + !!v.mediaKeys);
+})();
+</script>

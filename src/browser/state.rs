@@ -1,10 +1,33 @@
 //! What each button does in the browser, with no windowing code.
 
-use crate::{core::to_url, input::Nav, osk::{Osk, Out}};
+use crate::{core::to_url, data::Controls, input::Nav, osk::{Osk, Out}};
 use std::time::{Duration, Instant};
 
-pub const BAR: [&str; 9] =
-    ["Back", "Forward", "Reload", "Address", "Keyboard", "Bookmark", "Zoom out", "Zoom in", "Close browser"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Back,
+    Forward,
+    Reload,
+    Address,
+    Keyboard,
+    Bookmark,
+    ZoomOut,
+    ZoomIn,
+    Controls,
+    Close,
+}
+
+/// A key pressed in the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageKey {
+    Enter,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
@@ -12,8 +35,7 @@ pub enum Cmd {
     Step(Nav),
     Click,
     Type(String),
-    Backspace,
-    Enter,
+    Press(PageKey),
     Go(String),
     Back,
     Forward,
@@ -34,25 +56,46 @@ pub enum Mode {
 }
 
 pub struct State {
+    /// A web app rather than the general browser: no address and no bookmarks.
+    pub app: bool,
+    pub controls: Controls,
     pub mode: Mode,
     pub bar: usize,
     pub osk: Osk,
     pub address: String,
-    /// A physical keyboard is typing into the page, so arrows and Enter belong to the page.
-    pub typing: bool,
     ok_down: Option<(Instant, bool)>,
 }
 
 pub const HOLD: Duration = Duration::from_millis(600);
 
 impl State {
-    pub fn new() -> Self {
-        State { mode: Mode::Page, bar: 0, osk: Osk::new(), address: String::new(), typing: false, ok_down: None }
+    pub fn new(app: bool, controls: Controls) -> Self {
+        State { app, controls, mode: Mode::Page, bar: 0, osk: Osk::new(), address: String::new(), ok_down: None }
+    }
+
+    pub fn items(&self) -> Vec<Item> {
+        use Item::*;
+        let all = [Back, Forward, Reload, Address, Keyboard, Bookmark, ZoomOut, ZoomIn, Controls, Close];
+        all.into_iter().filter(|i| !(self.app && matches!(i, Address | Bookmark))).collect()
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        let name = |i: Item| match i {
+            Item::ZoomOut => "Zoom out".into(),
+            Item::ZoomIn => "Zoom in".into(),
+            Item::Controls => format!("Controls: {}", self.controls.name()),
+            i => format!("{i:?}"),
+        };
+        self.items().into_iter().map(name).collect()
+    }
+
+    /// Input from a controller, which some pages read by themselves.
+    pub fn pad(&mut self, n: Nav) -> Vec<Cmd> {
+        if self.controls == Controls::Pad && self.mode == Mode::Page { vec![] } else { self.nav(n) }
     }
 
     fn open(&mut self, m: Mode) {
         self.mode = m;
-        self.typing = false;
         self.osk = Osk::new();
         self.address.clear();
     }
@@ -65,19 +108,32 @@ impl State {
 
     pub fn nav(&mut self, n: Nav) -> Vec<Cmd> {
         match self.mode {
+            // A remote still sends keys while the page reads the controller.
+            Mode::Page if self.controls != Controls::Pointer => match n {
+                Nav::Up => return vec![Cmd::Press(PageKey::Up)],
+                Nav::Down => return vec![Cmd::Press(PageKey::Down)],
+                Nav::Left => return vec![Cmd::Press(PageKey::Left)],
+                Nav::Right => return vec![Cmd::Press(PageKey::Right)],
+                Nav::Select => return vec![Cmd::Press(PageKey::Enter)],
+                Nav::Back => return vec![Cmd::Press(PageKey::Escape)],
+                Nav::Y => self.open(Mode::Keys),
+                Nav::Menu | Nav::View => self.open(Mode::Bar),
+                Nav::X | Nav::Prev | Nav::Next => {}
+            },
             Mode::Page => match n {
                 Nav::Up | Nav::Down | Nav::Left | Nav::Right => return vec![Cmd::Step(n)],
                 Nav::Select => return vec![Cmd::Click],
                 Nav::Back => return vec![Cmd::Back],
                 Nav::Prev => return vec![Cmd::Back],
                 Nav::Next => return vec![Cmd::Forward],
+                Nav::X if self.app => {}
                 Nav::X => self.open(Mode::Address),
                 Nav::Y => self.open(Mode::Keys),
                 Nav::Menu | Nav::View => self.open(Mode::Bar),
             },
             Mode::Bar => match n {
-                Nav::Left => self.bar = (self.bar + BAR.len() - 1) % BAR.len(),
-                Nav::Right => self.bar = (self.bar + 1) % BAR.len(),
+                Nav::Left => self.bar = (self.bar + self.items().len() - 1) % self.items().len(),
+                Nav::Right => self.bar = (self.bar + 1) % self.items().len(),
                 Nav::Select => return self.bar_item(self.bar),
                 Nav::Up | Nav::Back | Nav::Menu | Nav::View => self.mode = Mode::Page,
                 _ => {}
@@ -91,24 +147,37 @@ impl State {
     }
 
     pub fn bar_item(&mut self, i: usize) -> Vec<Cmd> {
+        let Some(item) = self.items().get(i).copied() else { return vec![] };
         self.bar = i;
-        match i {
-            0 => vec![Cmd::Back],
-            1 => vec![Cmd::Forward],
-            2 => vec![Cmd::Reload],
-            3 => {
+        match item {
+            Item::Back => vec![Cmd::Back],
+            Item::Forward => vec![Cmd::Forward],
+            Item::Reload => vec![Cmd::Reload],
+            Item::Address => {
                 self.open(Mode::Address);
                 vec![]
             }
-            4 => {
+            Item::Keyboard => {
                 self.open(Mode::Keys);
                 vec![]
             }
-            5 => vec![Cmd::Bookmark],
-            6 => vec![Cmd::Zoom(1. / 1.15)],
-            7 => vec![Cmd::Zoom(1.15)],
-            _ => vec![Cmd::Close],
+            Item::Bookmark => vec![Cmd::Bookmark],
+            Item::ZoomOut => vec![Cmd::Zoom(1. / 1.15)],
+            Item::ZoomIn => vec![Cmd::Zoom(1.15)],
+            Item::Controls => {
+                self.controls = self.controls.next();
+                vec![]
+            }
+            Item::Close => vec![Cmd::Close],
         }
+    }
+
+    /// A real mouse pressed a key of the on-screen keyboard.
+    pub fn key_at(&mut self, row: usize, col: usize) -> Vec<Cmd> {
+        let Some(k) = self.osk.rows().get(row).and_then(|r| r.get(col)).cloned() else { return vec![] };
+        (self.osk.row, self.osk.col) = (row, col);
+        let out = self.osk.press(k);
+        self.typed(out)
     }
 
     pub fn typed(&mut self, out: Out) -> Vec<Cmd> {
@@ -117,11 +186,11 @@ impl State {
             Out::Text(t) if address => self.address.push_str(&t),
             Out::Text(t) => return vec![Cmd::Type(t)],
             Out::Backspace if address => drop(self.address.pop()),
-            Out::Backspace => return vec![Cmd::Backspace],
+            Out::Backspace => return vec![Cmd::Press(PageKey::Backspace)],
             Out::Cancel => self.mode = Mode::Page,
             Out::Done => {
                 self.mode = Mode::Page;
-                return if address { to_url(&self.address).map(Cmd::Go).into_iter().collect() } else { vec![Cmd::Enter] };
+                return if address { to_url(&self.address).map(Cmd::Go).into_iter().collect() } else { vec![Cmd::Press(PageKey::Enter)] };
             }
             Out::None => {}
         }
@@ -195,9 +264,13 @@ pub const EDITABLE: &str = r#"(function(){
 mod tests {
     use super::*;
 
+    fn web() -> State {
+        State::new(false, Controls::Pointer)
+    }
+
     #[test]
     fn address_entry() {
-        let mut s = State::new();
+        let mut s = web();
         s.nav(Nav::X);
         assert_eq!(s.mode, Mode::Address);
         for c in "gog.com".chars() {
@@ -209,11 +282,11 @@ mod tests {
 
     #[test]
     fn keyboard_types_into_page() {
-        let mut s = State::new();
+        let mut s = web();
         s.nav(Nav::Y);
         assert_eq!(s.nav(Nav::Select), [Cmd::Type("q".into())]);
-        assert_eq!(s.nav(Nav::X), [Cmd::Backspace]);
-        assert_eq!(s.nav(Nav::Menu), [Cmd::Enter]);
+        assert_eq!(s.nav(Nav::X), [Cmd::Press(PageKey::Backspace)]);
+        assert_eq!(s.nav(Nav::Menu), [Cmd::Press(PageKey::Enter)]);
         s.nav(Nav::Y);
         assert_eq!(s.nav(Nav::Back), []);
         assert_eq!(s.mode, Mode::Page);
@@ -221,7 +294,7 @@ mod tests {
 
     #[test]
     fn short_and_long_ok() {
-        let (mut s, t) = (State::new(), Instant::now());
+        let (mut s, t) = (web(), Instant::now());
         assert_eq!(s.ok(true, t), []);
         assert_eq!(s.ok(false, t + Duration::from_millis(90)), [Cmd::Click]);
         // Held on a remote that repeats: opens once, and letting go does nothing more.
@@ -243,9 +316,30 @@ mod tests {
 
     #[test]
     fn bar_reaches_close() {
-        let mut s = State::new();
+        let mut s = web();
         s.nav(Nav::Menu);
         s.nav(Nav::Left);
         assert_eq!(s.nav(Nav::Select), [Cmd::Close]);
+    }
+
+    #[test]
+    fn apps_send_keys_and_can_always_be_left() {
+        let mut s = State::new(true, Controls::Keys);
+        assert_eq!(s.nav(Nav::Up), [Cmd::Press(PageKey::Up)]);
+        assert_eq!(s.nav(Nav::Back), [Cmd::Press(PageKey::Escape)]);
+        assert!(!s.items().contains(&Item::Address));
+        for c in Controls::ALL {
+            let (mut s, t) = (State::new(true, c), Instant::now());
+            s.ok(true, t);
+            s.ok(false, t + HOLD);
+            s.nav(Nav::Left);
+            assert_eq!(s.pad(Nav::Select), [Cmd::Close], "{c:?}");
+        }
+    }
+
+    #[test]
+    fn games_get_the_controller_to_themselves() {
+        let mut s = State::new(true, Controls::Pad);
+        assert_eq!((s.pad(Nav::Select), s.pad(Nav::Menu), s.mode), (vec![], vec![], Mode::Page));
     }
 }

@@ -4,6 +4,8 @@
 //! The page being viewed has no way to call into Couch. Only the bar at the bottom,
 //! which is Couch's own HTML, can.
 
+#[cfg(target_os = "linux")]
+pub mod chrome;
 mod state;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -13,17 +15,17 @@ mod sys;
 mod sys;
 
 use crate::{
-    data::{self, Bookmark, Store},
+    data::{self, Bookmark, Controls, Store},
     input::{Nav, Pad, PadFrame, curve},
     osk::{Key, Out},
     store::{epic, gog},
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use state::{Cmd, Mode, State};
+use state::{Cmd, Mode, PageKey, State};
 use std::{io::{BufRead, Write}, time::{Duration, Instant}};
 use tao::{
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, DeviceEventFilter, EventLoopBuilder, EventLoopProxy},
     window::{Fullscreen, WindowBuilder},
 };
@@ -35,6 +37,68 @@ pub enum FromBrowser {
     Code { store: String, code: String },
     Error(String),
 }
+
+/// How to open the browser.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Opts {
+    pub url: Option<String>,
+    pub sign_in: Option<Store>,
+    /// The name of a web app; none for the general browser.
+    pub app: Option<String>,
+    pub controls: Controls,
+    /// Asks sites for their TV version.
+    pub tv: bool,
+}
+
+impl Opts {
+    pub fn to_args(&self) -> Vec<String> {
+        let mut a: Vec<String> = match self.sign_in {
+            Some(s) => vec!["--sign-in".into(), s.id().into()],
+            None => vec!["--browser".into()],
+        };
+        a.extend(self.url.clone());
+        if let Some(n) = &self.app {
+            a.extend(["--app".into(), n.clone()]);
+        }
+        if self.controls != Controls::Pointer {
+            a.extend(["--controls".into(), self.controls.id().into()]);
+        }
+        if self.tv {
+            a.push("--tv".into());
+        }
+        a
+    }
+
+    /// Reads what `to_args` writes. None when something is not understood.
+    pub fn from_args(args: &[String]) -> Option<Self> {
+        let mut o = Opts::default();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--browser" => {}
+                "--sign-in" => o.sign_in = Some(Store::parse(it.next()?)?),
+                "--app" => o.app = Some(it.next()?.clone()),
+                "--controls" => o.controls = Controls::parse(it.next()?)?,
+                "--tv" => o.tv = true,
+                u if !u.starts_with("--") && o.url.is_none() => o.url = Some(u.into()),
+                _ => return None,
+            }
+        }
+        Some(o)
+    }
+}
+
+/// The browser that can play protected video on this computer, if there is one.
+pub fn protected_video() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return chrome::find().map(|f| f.1);
+    #[cfg(windows)]
+    Some("Microsoft Edge WebView2")
+}
+
+/// How Couch introduces itself to sites that have a TV version.
+const TV_AGENT: &str =
+    "Mozilla/5.0 (Linux; Android 12; Android TV; Couch) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 SMART-TV";
 
 /// Launcher side: runs the browser and passes on what it reports.
 pub fn run_child(args: &[String], mut on: impl FnMut(FromBrowser)) -> Result<()> {
@@ -85,6 +149,8 @@ pub enum Ev {
     Editable(String),
     Bar(String),
     CheckFocus,
+    /// The page entered or left fullscreen.
+    Full(bool),
     Redraw,
 }
 
@@ -106,12 +172,21 @@ struct App {
     zoom: f64,
     cursor: (f64, f64),
     scroll: (f64, f64),
+    full: bool,
+    name: String,
     last_pad: Instant,
     retried: bool,
 }
 
-pub fn run(url: Option<String>, sign_in: Option<Store>) {
-    if let Err(e) = start(url, sign_in) {
+pub fn run(o: Opts) {
+    #[cfg(target_os = "linux")]
+    if o.sign_in.is_none() && chrome::find().is_some() {
+        match chrome::run(&o, &start_url(&o)) {
+            Ok(()) => return,
+            Err(e) => log::warn!("{e:#}; using WebKit instead"),
+        }
+    }
+    if let Err(e) = start(o) {
         log::error!("{e:#}");
         report(&FromBrowser::Error(if cfg!(windows) {
             "The browser could not start. It needs Microsoft Edge WebView2, which Windows Update normally installs.".into()
@@ -122,19 +197,24 @@ pub fn run(url: Option<String>, sign_in: Option<Store>) {
     }
 }
 
+fn start_url(o: &Opts) -> String {
+    match &o.url {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.clone(),
+        _ => "https://duckduckgo.com".into(),
+    }
+}
+
 fn allowed(url: &str) -> bool {
     ["https:", "http:", "about:", "blob:", "data:"].iter().any(|s| url.starts_with(s))
 }
 
-fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
+fn start(o: Opts) -> Result<()> {
+    let sign_in = o.sign_in;
     let url = match sign_in {
         Some(Store::Epic) => epic::login_url(),
         Some(Store::Gog) => gog::login_url(),
         Some(Store::Steam) => bail!("Steam signs in with a QR code"),
-        None => match url {
-            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
-            _ => "https://duckduckgo.com".into(),
-        },
+        None => start_url(&o),
     };
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     // While a program listens for raw input, Windows does not call its keyboard hook,
@@ -169,7 +249,7 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
     };
     let (code, title, open) = (send(Ev::GogCode), send(Ev::Title), send(Ev::Open));
     let p = proxy.clone();
-    let page = WebViewBuilder::new_with_web_context(&mut context)
+    let mut page = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(&url)
         .with_autoplay(true)
         .with_clipboard(true)
@@ -191,11 +271,14 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
         .with_on_page_load_handler(move |e, url| {
             let _ = p.send_event(Ev::Load { done: matches!(e, PageLoadEvent::Finished), url });
         });
+    if o.tv {
+        page = page.with_user_agent(TV_AGENT);
+    }
     let bar_msg = send(Ev::Bar);
     // Given its own folder: by default WebView2 would write next to the program.
     let mut bar_context = WebContext::new(Some(data::dir().join("web-bar")));
     let bar = WebViewBuilder::new_with_web_context(&mut bar_context)
-        .with_html(include_str!("bar.html"))
+        .with_html(BAR_HTML)
         .with_focused(false)
         .with_background_color((11, 14, 20, 255))
         .with_ipc_handler(move |r| bar_msg(r.into_body()))
@@ -211,7 +294,7 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
         loop {
             let f = pad.poll(false);
             let moving = curve(f.left) != (0., 0.) || curve(f.right) != (0., 0.);
-            if (moving || !f.nav.is_empty()) && p.send_event(Ev::Pad(f)).is_err() {
+            if (moving || f.start_held || !f.nav.is_empty()) && p.send_event(Ev::Pad(f)).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(8));
@@ -219,27 +302,36 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
     });
 
     let mut app = App {
-        view, bar, sys, proxy, st: State::new(), sign_in, title: String::new(), url, loading: true, note: None,
-        pad_hints: false, zoom: 1., cursor: (0., 0.), scroll: (0., 0.), last_pad: Instant::now(), retried: false,
+        view, bar, sys, proxy, st: State::new(o.app.is_some(), o.controls), sign_in, title: String::new(), url, loading: true, note: None,
+        pad_hints: false, zoom: 1., cursor: (0., 0.), scroll: (0., 0.), last_pad: Instant::now(), retried: false, full: false,
+        name: o.app.unwrap_or_default(),
     };
     log::debug!("web views ready");
     app.layout();
     let (w, h) = app.sys.page_size();
-    app.zoom = (h / 1080. * 1.25).clamp(0.5, 4.);
+    app.zoom = (h / 1080. * if o.tv { 1. } else { 1.25 }).clamp(0.5, 4.);
     let _ = app.view.zoom(app.zoom);
     app.move_to(w / 2., h / 2.);
     let _ = app.view.focus();
 
     event_loop.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
+        // Hides the pointer when it rests. Each event starts the wait again.
+        if let Event::NewEvents(StartCause::ResumeTimeReached { .. }) = event {
+            app.sys.show_cursor(false);
+            *flow = ControlFlow::Wait;
+        }
         // These must live as long as the views.
         let _ = (&window, &context, &bar_context);
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested | WindowEvent::Destroyed, .. } => *flow = ControlFlow::Exit,
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.layout(),
             Event::UserEvent(e) => {
+                let used = matches!(e, Ev::Pad(_) | Ev::Key(_) | Ev::Nearest(..));
                 if app.event(e) {
                     *flow = ControlFlow::Exit;
+                } else if used {
+                    app.sys.show_cursor(app.st.controls == Controls::Pointer);
+                    *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(4));
                 }
             }
             _ => {}
@@ -262,11 +354,14 @@ impl App {
                 }
                 self.pad_hints = true;
                 self.sticks(&f);
-                if f.nav.is_empty() {
+                let menu = f.start_held && self.st.controls == Controls::Pad && self.st.mode == Mode::Page;
+                if menu {
+                    self.st.nav(Nav::Menu);
+                } else if f.nav.is_empty() {
                     return false;
                 }
                 for n in f.nav {
-                    let c = self.st.nav(n);
+                    let c = self.st.pad(n);
                     if self.run(c) {
                         return true;
                     }
@@ -331,14 +426,7 @@ impl App {
                 }
                 let cmds = match serde_json::from_str(&m) {
                     Ok(FromBar::Item(i)) => self.st.bar_item(i),
-                    Ok(FromBar::Key((r, c))) => match self.st.osk.rows().get(r).and_then(|x| x.get(c)).cloned() {
-                        Some(k) => {
-                            (self.st.osk.row, self.st.osk.col) = (r, c);
-                            let out = self.st.osk.press(k);
-                            self.st.typed(out)
-                        }
-                        None => vec![],
-                    },
+                    Ok(FromBar::Key((r, c))) => self.st.key_at(r, c),
                     Err(_) => vec![],
                 };
                 if self.run(cmds) {
@@ -346,6 +434,7 @@ impl App {
                 }
             }
             Ev::CheckFocus => self.eval(state::EDITABLE, Ev::Editable),
+            Ev::Full(f) => self.full = f,
             Ev::Redraw => {}
         }
         self.layout();
@@ -361,6 +450,7 @@ impl App {
         for c in cmds {
             match c {
                 Cmd::Close => return true,
+                Cmd::Back | Cmd::Press(PageKey::Escape) if self.full => drop(self.view.evaluate_script("document.exitFullscreen()")),
                 Cmd::Back => {
                     if self.view.can_go_back().unwrap_or(false) {
                         let _ = self.view.go_back();
@@ -392,8 +482,7 @@ impl App {
                     });
                 }
                 Cmd::Type(t) => self.sys.text(&self.view, &t),
-                Cmd::Backspace => self.sys.key(&self.view, false),
-                Cmd::Enter => self.sys.key(&self.view, true),
+                Cmd::Press(k) => self.sys.key(&self.view, k),
                 Cmd::Step(n) => {
                     let (dx, dy) = dir(n);
                     let (x, y) = (self.cursor.0 / self.zoom, self.cursor.1 / self.zoom);
@@ -431,7 +520,7 @@ impl App {
     fn sticks(&mut self, f: &PadFrame) {
         let dt = self.last_pad.elapsed().as_secs_f64().min(0.03);
         self.last_pad = Instant::now();
-        if self.st.mode != Mode::Page {
+        if self.st.mode != Mode::Page || self.st.controls != Controls::Pointer {
             return;
         }
         let u = self.sys.page_size().1 / 1080.;
@@ -453,26 +542,46 @@ impl App {
     fn layout(&mut self) {
         let u = self.sys.window_size().1 / 1080.;
         let keys = matches!(self.st.mode, Mode::Keys | Mode::Address);
-        self.sys.keep_keys(self.st.mode != Mode::Page, matches!(self.st.mode, Mode::Address));
-        self.sys.layout(&self.view, &self.bar, u * if keys { 484. } else { 76. });
-        let host = url::Url::parse(&self.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-        let rows: Vec<Vec<_>> = self.st.osk.rows().iter().map(|r| r.iter().map(|k| serde_json::json!({
-            "t": k.label(), "w": k.width(),
-            "lit": (*k == Key::Shift && self.st.osk.shift) || (*k == Key::Symbols && self.st.osk.symbols),
-        })).collect()).collect();
-        let hints: &[(&str, &str)] = match (keys, self.pad_hints) {
-            (true, true) => &[("A", "Type"), ("X", "Delete"), ("Start", "Done"), ("B", "Close")],
-            (true, false) => &[("OK", "Type"), ("Back", "Close")],
-            (false, true) => &[("A", "Click"), ("B", "Back"), ("X", "Address"), ("Y", "Keyboard"), ("Start", "Menu")],
-            (false, false) => &[("OK", "Click"), ("Hold OK", "Menu"), ("Back", "Go back")],
-        };
-        let s = serde_json::json!({
-            "unit": u, "mode": format!("{:?}", self.st.mode), "items": state::BAR, "bar": self.st.bar,
-            "address": self.st.address, "title": self.title, "host": host, "loading": self.loading, "note": self.note,
-            "rows": rows, "row": self.st.osk.row, "col": self.st.osk.col, "hints": hints,
-        });
+        self.sys.keep_keys(self.st.mode != Mode::Page || self.st.controls != Controls::Pointer, matches!(self.st.mode, Mode::Address));
+        // Web apps and fullscreen video get the whole screen.
+        let hidden = self.st.mode == Mode::Page && self.note.is_none() && (self.full || (self.st.app && !self.loading));
+        self.sys.layout(&self.view, &self.bar, u * if hidden { 0. } else if keys { 484. } else { 76. });
+        let title = if self.title.is_empty() { &self.name } else { &self.title };
+        let mut s = bar_state(&self.st, title, &self.url, self.loading, self.note.as_deref(), self.pad_hints);
+        s["unit"] = u.into();
         let _ = self.bar.evaluate_script(&format!("window.render&&render({s})"));
     }
+}
+
+const BAR_HTML: &str = concat!(
+    "<!doctype html><meta charset=utf-8><style>html,body{margin:0;height:100%;overflow:hidden;background:#0b0e14}", include_str!("bar.css"),
+    "</style><div id=root></div><script>", include_str!("bar.js"),
+    "const root=document.getElementById('root'),draw=couchBar(root,m=>window.ipc.postMessage(JSON.stringify(m)));
+     function render(s){root.style.setProperty('--u',s.unit+'px');draw(s)}</script>",
+);
+
+/// What `bar.js` draws.
+fn bar_state(st: &State, title: &str, url: &str, loading: bool, note: Option<&str>, pad: bool) -> serde_json::Value {
+    let keys = matches!(st.mode, Mode::Keys | Mode::Address);
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let rows: Vec<Vec<_>> = st.osk.rows().iter().map(|r| r.iter().map(|k| serde_json::json!({
+        "t": k.label(), "w": k.width(),
+        "lit": (*k == Key::Shift && st.osk.shift) || (*k == Key::Symbols && st.osk.symbols),
+    })).collect()).collect();
+    let hints: &[(&str, &str)] = match (keys, pad, st.controls) {
+        (true, true, _) => &[("A", "Type"), ("X", "Delete"), ("Start", "Done"), ("B", "Close")],
+        (true, false, _) => &[("OK", "Type"), ("Back", "Close")],
+        (false, true, Controls::Pad) => &[("Hold Start", "Couch menu")],
+        (false, true, Controls::Keys) => &[("A", "Select"), ("B", "Back"), ("Y", "Keyboard"), ("Start", "Menu")],
+        (false, true, _) if st.app => &[("A", "Click"), ("B", "Back"), ("Y", "Keyboard"), ("Start", "Menu")],
+        (false, true, _) => &[("A", "Click"), ("B", "Back"), ("X", "Address"), ("Y", "Keyboard"), ("Start", "Menu")],
+        (false, false, Controls::Pointer) => &[("OK", "Click"), ("Hold OK", "Menu"), ("Back", "Go back")],
+        (false, false, _) => &[("Hold OK", "Couch menu")],
+    };
+    serde_json::json!({
+        "mode": format!("{:?}", st.mode), "items": st.labels(), "bar": st.bar, "address": st.address, "title": title,
+        "host": host, "loading": loading, "note": note, "rows": rows, "row": st.osk.row, "col": st.osk.col, "hints": hints,
+    })
 }
 
 fn dir(n: Nav) -> (f64, f64) {
@@ -481,5 +590,23 @@ fn dir(n: Nav) -> (f64, f64) {
         Nav::Down => (0., 1.),
         Nav::Left => (-1., 0.),
         _ => (1., 0.),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_survive_the_command_line() {
+        let all = [
+            Opts::default(),
+            Opts { sign_in: Some(Store::Gog), ..Opts::default() },
+            Opts { url: Some("https://x.tv/".into()), app: Some("--tv My app".into()), controls: Controls::Pad, tv: true, ..Opts::default() },
+        ];
+        for o in all {
+            assert_eq!(Opts::from_args(&o.to_args()), Some(o));
+        }
+        assert_eq!(Opts::from_args(&["--browser".into(), "--oops".into()]), None);
     }
 }

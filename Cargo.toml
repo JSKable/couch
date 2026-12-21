@@ -14,11 +14,12 @@ tao = "0.38"
 ureq = { version = "3", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
 qrcode = { version = "0.14", default-features = false }
 futures = "0.3"
 base64 = "0.22"
 url = "2"
+apk-info = "1.1.1"
 dirs = "6"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -28,6 +29,8 @@ env_logger = { version = "0.11", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 gdk = "0.19"
+libc = "0.2"
+webkit2gtk = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -35,6 +38,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
 ] }
 windows-registry = "0.6"
+webview2-com = "0.39"
 
 [profile.release]
 opt-level = 3

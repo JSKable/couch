@@ -59,6 +59,16 @@ Key $back; Key $ok 900; Shot 7-menu
 Key $left, $ok; Start-Sleep 2
 $closed = $p.HasExited
 if (!$closed) { Shot 8-not-closed; Stop-Process $p }
+
+# A web app with TV keys, showing protected video.
+$p = Open app @('--browser', 'http://127.0.0.1:8899/drm.html', '--app', 'Movie', '--controls', 'keys')
+foreach ($n in 1..90) { if ((Get-Content shots\page.log -Raw) -match 'protected video plays|widevine false|load failed') { break }; Start-Sleep 1 }
+Write-Host "protected video answered after $n seconds"
+Key $right; Shot 9-app
+Key $ok 900; Shot 10-app-menu
+Key $left, $ok; Start-Sleep 2
+$appClosed = $p.HasExited
+if (!$appClosed) { Shot 11-app-not-closed; Stop-Process $p }
 Stop-Process $web
 $log = Get-Content shots\page.log -Raw
 Write-Host $log
@@ -66,3 +76,6 @@ Get-Content shots\browser.err
 if ($log -notmatch 'click box trusted=true') { throw 'the text box was not clicked' }
 if ($log -notmatch 'input qw') { throw 'the on-screen keyboard did not type' }
 if (!$closed) { throw 'the menu did not close the browser' }
+if ($log -notmatch 'key ArrowRight trusted=true') { throw 'the app did not get the arrow key' }
+if (!$appClosed) { throw 'the menu did not close the app' }
+if ($log -notmatch 'protected video plays, encrypted=true') { throw 'protected video did not play' }

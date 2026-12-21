@@ -112,6 +112,8 @@ pub struct Pad {
     dpad: Vec<Nav>,
     stick: Option<Nav>,
     repeat: Repeat,
+    /// When Start went down, until its long press has been reported.
+    start: Option<Instant>,
 }
 
 #[derive(Default, Debug)]
@@ -119,14 +121,18 @@ pub struct PadFrame {
     pub nav: Vec<Nav>,
     pub left: (f32, f32),
     pub right: (f32, f32),
+    /// Start has just been held for a second.
+    pub start_held: bool,
 }
+
+const START_HOLD: Duration = Duration::from_millis(1000);
 
 impl Pad {
     pub fn new() -> Self {
         let gilrs = Gilrs::new()
             .inspect_err(|e| log::warn!("controllers unavailable: {e}"))
             .ok();
-        Pad { gilrs, dpad: vec![], stick: None, repeat: Repeat::default() }
+        Pad { gilrs, dpad: vec![], stick: None, repeat: Repeat::default(), start: None }
     }
 
     pub fn connected(&self) -> Option<String> {
@@ -134,12 +140,17 @@ impl Pad {
         g.gamepads().next().map(|(_, p)| p.name().to_string())
     }
 
-    /// `stick_navigates` is off in the browser, where the left stick moves the cursor.
+    /// `stick_navigates` is off where the left stick moves a pointer.
     pub fn poll(&mut self, stick_navigates: bool) -> PadFrame {
         let mut f = PadFrame::default();
         let Some(g) = self.gilrs.as_mut() else { return f };
         while let Some(ev) = g.next_event() {
             match ev.event {
+                EventType::ButtonPressed(Button::Start, _) => {
+                    self.start = Some(Instant::now());
+                    f.nav.push(Nav::Menu);
+                }
+                EventType::ButtonReleased(Button::Start, _) => self.start = None,
                 EventType::ButtonPressed(b, _) => match button_to_nav(b) {
                     Some(n @ (Nav::Up | Nav::Down | Nav::Left | Nav::Right)) => self.dpad.push(n),
                     Some(n) => f.nav.push(n),
@@ -150,9 +161,16 @@ impl Pad {
                         self.dpad.retain(|d| *d != n);
                     }
                 }
-                EventType::Disconnected => self.dpad.clear(),
+                EventType::Disconnected => {
+                    self.dpad.clear();
+                    self.start = None;
+                }
                 _ => {}
             }
+        }
+        if self.start.is_some_and(|t| t.elapsed() >= START_HOLD) {
+            self.start = None;
+            f.start_held = true;
         }
         for (_, p) in g.gamepads() {
             let take = |slot: &mut (f32, f32), x, y| {

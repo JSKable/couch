@@ -1,7 +1,7 @@
 //! Windows: WebView2. The real mouse pointer and keyboard are driven with SendInput,
 //! so pages and embedded frames see ordinary input.
 
-use super::{Ev, KeyIn};
+use super::{Ev, KeyIn, state::PageKey};
 use crate::input::Nav;
 use anyhow::Result;
 use std::{cell::RefCell, mem::size_of};
@@ -12,7 +12,8 @@ use windows::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use wry::{Rect, WebView, WebViewBuilder};
+use webview2_com::ContainsFullScreenElementChangedEventHandler;
+use wry::{Rect, WebView, WebViewBuilder, WebViewExtWindows};
 
 pub struct Sys {
     hwnd: HWND,
@@ -42,6 +43,18 @@ pub fn build(window: &Window, page: WebViewBuilder, bar: WebViewBuilder, proxy: 
     let view = page.build_as_child(window)?;
     let bar = bar.build_as_child(window)?;
     let hwnd = HWND(window.hwnd() as _);
+    let tell = proxy.clone();
+    let changed = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |v, _| {
+        if let Some(v) = v {
+            let mut full = Default::default();
+            // SAFETY: `full` is valid for writing.
+            unsafe { v.ContainsFullScreenElement(&mut full)? };
+            let _ = tell.send_event(Ev::Full(full.as_bool()));
+        }
+        Ok(())
+    }));
+    // SAFETY: the token is only needed to stop listening, which never happens.
+    unsafe { view.webview().add_ContainsFullScreenElementChanged(&changed, &mut 0)? };
     HOOK.set(Some(Hook { hwnd, proxy, keep: false, address: false, typing: false }));
     // SAFETY: `hook` matches the signature Windows expects and lives as long as the program.
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(GetModuleHandleW(None)?.into()), 0)? };
@@ -184,6 +197,8 @@ impl Sys {
         let _ = view.set_bounds(rect(0., h - bar_height));
         let _ = bar.set_bounds(rect(h - bar_height, bar_height));
     }
+    /// The system pointer is used, and pages hide it over video themselves.
+    pub fn show_cursor(&self, _: bool) {}
     pub fn move_cursor(&self, _: &WebView, (x, y): (f64, f64)) {
         let mut p = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };
         // SAFETY: `p` is valid for reading and writing.
@@ -213,9 +228,17 @@ impl Sys {
             send(&[key(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE), key(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
         }
     }
-    pub fn key(&self, view: &WebView, enter: bool) {
+    pub fn key(&self, view: &WebView, k: PageKey) {
         let _ = view.focus();
-        let vk = if enter { VK_RETURN } else { VK_BACK };
-        send(&[key(vk, 0, KEYBD_EVENT_FLAGS(0)), key(vk, 0, KEYEVENTF_KEYUP)]);
+        let (vk, flags) = match k {
+            PageKey::Enter => (VK_RETURN, KEYBD_EVENT_FLAGS(0)),
+            PageKey::Backspace => (VK_BACK, KEYBD_EVENT_FLAGS(0)),
+            PageKey::Escape => (VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+            PageKey::Up => (VK_UP, KEYEVENTF_EXTENDEDKEY),
+            PageKey::Down => (VK_DOWN, KEYEVENTF_EXTENDEDKEY),
+            PageKey::Left => (VK_LEFT, KEYEVENTF_EXTENDEDKEY),
+            PageKey::Right => (VK_RIGHT, KEYEVENTF_EXTENDEDKEY),
+        };
+        send(&[key(vk, 0, flags), key(vk, 0, flags | KEYEVENTF_KEYUP)]);
     }
 }

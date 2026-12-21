@@ -2,24 +2,27 @@
 //! This keeps the whole interface testable without a window.
 
 use crate::{
-    data::{Bookmark, Game, Prefs, Store},
+    apps::Item,
+    data::{AppEntry, AppKind, Bookmark, Game, Prefs, Store},
     input::Nav,
     launch::Power,
     osk::{Osk, Out},
 };
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Home,
     Library,
+    Apps,
     Web,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Home, Tab::Library, Tab::Web, Tab::Settings];
+    pub const ALL: [Tab; 5] = [Tab::Home, Tab::Library, Tab::Apps, Tab::Web, Tab::Settings];
     pub fn name(self) -> &'static str {
-        ["Home", "Library", "Web", "Settings"][self as usize]
+        ["Home", "Library", "Apps", "Web", "Settings"][self as usize]
     }
 }
 
@@ -60,16 +63,19 @@ impl Filter {
 pub enum Setting {
     Account(Store),
     Refresh,
+    /// Whether Netflix and the like can play.
+    Video,
     Autostart,
     Power,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 6] = [
+    pub const ALL: [Setting; 7] = [
         Setting::Account(Store::Steam),
         Setting::Account(Store::Epic),
         Setting::Account(Store::Gog),
         Setting::Refresh,
+        Setting::Video,
         Setting::Autostart,
         Setting::Power,
     ];
@@ -87,9 +93,29 @@ pub enum GameAct {
 pub const POWER_ITEMS: [&str; 5] = ["Return to Couch", "Sleep", "Restart", "Shut down", "Exit Couch"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppAct {
+    Open,
+    Controls,
+    Tv,
+    Rename,
+    Remove,
+}
+
+/// What the on-screen keyboard is asking for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    /// An address or a search, for the browser.
+    Browse,
+    AppAddress,
+    AppName { url: String },
+    Rename(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     Power(Power),
     SignOut(Store),
+    RemoveApp(String),
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +127,11 @@ pub enum Modal {
     /// The sign-in address, once Steam has sent it.
     SteamQr { url: Option<String> },
     Search { osk: Osk },
-    Address { osk: Osk, text: String },
+    Entry { osk: Osk, text: String, what: Entry },
+    App { id: String, sel: usize },
+    /// Choosing an APK. No folder means the list of places to start from; no items, still reading.
+    Files { dir: Option<PathBuf>, items: Option<Vec<Item>>, sel: usize },
+    Info { title: String, text: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +139,17 @@ pub enum Effect {
     Play(String),
     Install(String),
     Browse(String),
+    OpenApp(String),
+    /// Looks for the web app's icon.
+    FetchIcon(String),
+    /// Checks that Android apps can run, then shows the file list.
+    PickApk,
+    List(Option<PathBuf>),
+    AddApk(PathBuf),
+    /// Uninstalls it if it is an Android app.
+    RemoveApp(AppEntry),
+    AboutVideo,
+    Say(&'static str),
     SignIn(Store),
     CancelSteam,
     SignOut(Store),
@@ -121,6 +162,9 @@ pub enum Effect {
 
 pub const COLS: usize = 7;
 pub const WEB_COLS: usize = 4;
+pub const APP_COLS: usize = 6;
+/// Tiles before the apps themselves.
+pub const APP_ADD: [&str; 2] = ["Add web app", "Add Android app"];
 
 pub struct Core {
     pub games: Vec<Game>,
@@ -137,6 +181,7 @@ pub struct Core {
     pub sel: usize,
     pub query: String,
     pub web: usize,
+    pub app: usize,
     pub setting: usize,
     pub modal: Option<Modal>,
 }
@@ -145,7 +190,7 @@ impl Core {
     pub fn new(games: Vec<Game>, prefs: Prefs, signed_in: Vec<Store>) -> Self {
         let mut c = Core {
             games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: 0,
-            on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, setting: 0, modal: None,
+            on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, app: 0, setting: 0, modal: None,
         };
         c.rebuild();
         c
@@ -290,6 +335,7 @@ impl Core {
         match self.tab {
             Tab::Home => self.nav_home(n),
             Tab::Library => self.nav_library(n),
+            Tab::Apps => self.nav_apps(n),
             Tab::Web => self.nav_web(n),
             Tab::Settings => self.nav_settings(n),
         }
@@ -383,12 +429,100 @@ impl Core {
             Nav::Up => self.web -= WEB_COLS,
             Nav::Down if self.web / WEB_COLS < last / WEB_COLS => self.web = (self.web + WEB_COLS).min(last),
             Nav::Select if self.web == 0 => {
-                self.modal = Some(Modal::Address { osk: Osk::new(), text: String::new() });
+                self.ask(Entry::Browse, "");
             }
             Nav::Select => return vec![Effect::Browse(self.prefs.bookmarks[self.web - 1].url.clone())],
             _ => {}
         }
         vec![]
+    }
+
+    fn ask(&mut self, what: Entry, text: &str) {
+        self.modal = Some(Modal::Entry { osk: Osk::new(), text: text.into(), what });
+    }
+
+    pub fn find_app(&self, id: &str) -> Option<&AppEntry> {
+        self.prefs.apps.iter().find(|a| a.id == id)
+    }
+
+    fn nav_apps(&mut self, n: Nav) -> Vec<Effect> {
+        let last = self.prefs.apps.len() + APP_ADD.len() - 1;
+        self.app = self.app.min(last);
+        let chosen = self.app.checked_sub(APP_ADD.len()).map(|i| self.prefs.apps[i].id.clone());
+        match (n, chosen) {
+            (Nav::Left, _) => self.app = self.app.saturating_sub(1),
+            (Nav::Right, _) => self.app = (self.app + 1).min(last),
+            (Nav::Up, _) if self.app < APP_COLS => self.on_tabs = true,
+            (Nav::Up, _) => self.app -= APP_COLS,
+            (Nav::Down, _) if self.app / APP_COLS < last / APP_COLS => self.app = (self.app + APP_COLS).min(last),
+            (Nav::Select, None) if self.app == 0 => self.ask(Entry::AppAddress, ""),
+            (Nav::Select, None) => return vec![Effect::PickApk],
+            (Nav::Select, Some(id)) => self.modal = Some(Modal::App { id, sel: 0 }),
+            (Nav::X, Some(id)) => return vec![Effect::OpenApp(id)],
+            _ => {}
+        }
+        vec![]
+    }
+
+    pub fn app_actions(&self, id: &str) -> Vec<(AppAct, String)> {
+        let Some(a) = self.find_app(id) else { return vec![] };
+        let mut v = vec![(AppAct::Open, "Open".to_string())];
+        if let AppKind::Web { controls, tv, .. } = &a.kind {
+            v.push((AppAct::Controls, format!("Controls: {}", controls.name())));
+            v.push((AppAct::Tv, format!("Ask for the TV version: {}", if *tv { "On" } else { "Off" })));
+        }
+        v.extend([(AppAct::Rename, "Rename".into()), (AppAct::Remove, "Remove".into())]);
+        v
+    }
+
+    fn app_act(&mut self, id: &str, act: AppAct, fx: &mut Vec<Effect>) -> bool {
+        let Some(a) = self.prefs.apps.iter_mut().find(|a| a.id == id) else { return false };
+        match (act, &mut a.kind) {
+            (AppAct::Open, _) => fx.push(Effect::OpenApp(id.into())),
+            (AppAct::Controls, AppKind::Web { controls, .. }) => {
+                *controls = controls.next();
+                fx.push(Effect::SavePrefs);
+                return true;
+            }
+            (AppAct::Tv, AppKind::Web { tv, .. }) => {
+                *tv = !*tv;
+                fx.push(Effect::SavePrefs);
+                return true;
+            }
+            (AppAct::Rename, _) => {
+                let name = a.name.clone();
+                self.ask(Entry::Rename(id.into()), &name);
+            }
+            (AppAct::Remove, _) => self.modal = Some(Modal::Confirm { ask: Ask::RemoveApp(id.into()), yes: false }),
+            _ => {}
+        }
+        false
+    }
+
+    /// Adds an app, or replaces one with the same id, and moves the cursor to it.
+    pub fn add_app(&mut self, mut a: AppEntry) {
+        let i = match self.prefs.apps.iter().position(|x| x.id == a.id) {
+            Some(i) => {
+                a.name = self.prefs.apps[i].name.clone(); // the user may have renamed it
+                self.prefs.apps[i] = a;
+                i
+            }
+            None => {
+                self.prefs.apps.push(a);
+                self.prefs.apps.len() - 1
+            }
+        };
+        self.app = i + APP_ADD.len();
+    }
+
+    /// The answer to `Effect::List`.
+    pub fn listed(&mut self, from: Option<PathBuf>, found: Vec<Item>) {
+        if let Some(Modal::Files { dir, items, sel }) = &mut self.modal
+            && *dir == from
+            && items.is_none()
+        {
+            (*items, *sel) = (Some(found), 0);
+        }
     }
 
     fn nav_settings(&mut self, n: Nav) -> Vec<Effect> {
@@ -407,6 +541,7 @@ impl Core {
                     return vec![Effect::SignIn(s)];
                 }
                 Setting::Refresh => return vec![Effect::Refresh],
+                Setting::Video => return vec![Effect::AboutVideo],
                 Setting::Autostart => return vec![Effect::ToggleAutostart],
                 Setting::Power => self.modal = Some(Modal::Power { sel: 0 }),
             },
@@ -481,10 +616,17 @@ impl Core {
                 }
                 Nav::Select => {
                     if *yes {
-                        fx.push(match *ask {
-                            Ask::Power(p) => Effect::Power(p),
-                            Ask::SignOut(s) => Effect::SignOut(s),
-                        });
+                        match ask {
+                            Ask::Power(p) => fx.push(Effect::Power(*p)),
+                            Ask::SignOut(s) => fx.push(Effect::SignOut(*s)),
+                            Ask::RemoveApp(id) => {
+                                if let Some(i) = self.prefs.apps.iter().position(|a| a.id == *id) {
+                                    let a = self.prefs.apps.remove(i);
+                                    fx.extend([Effect::SavePrefs, Effect::RemoveApp(a)]);
+                                }
+                                self.app = self.app.min(self.prefs.apps.len() + APP_ADD.len() - 1);
+                            }
+                        }
                     }
                     false
                 }
@@ -500,10 +642,50 @@ impl Core {
                 let out = osk.nav(n);
                 self.typed_search(&out)
             }
-            Modal::Address { osk, text } => {
+            Modal::Entry { osk, text, what } => {
                 let out = osk.nav(n);
-                Self::typed_address(text, &out, &mut fx)
+                self.typed_entry(what, text, &out, &mut fx)
             }
+            Modal::App { id, sel } => {
+                let acts = self.app_actions(id);
+                step(sel, acts.len());
+                match (n, acts.get(*sel)) {
+                    (Nav::Back, _) | (_, None) => false,
+                    (Nav::Select, Some((act, _))) => self.app_act(id, *act, &mut fx),
+                    _ => true,
+                }
+            }
+            Modal::Files { dir, items, sel } => {
+                let n_items = items.as_ref().map_or(0, Vec::len);
+                step(sel, n_items);
+                match n {
+                    // Back goes up, until the places Couch started from.
+                    Nav::Back | Nav::Left => match dir.take() {
+                        Some(d) => {
+                            let start = crate::apps::places().iter().any(|p| p.path == d);
+                            *dir = if start { None } else { d.parent().map(Into::into) };
+                            *items = None;
+                            fx.push(Effect::List(dir.clone()));
+                            true
+                        }
+                        None => n == Nav::Left,
+                    },
+                    Nav::Select => match items.as_ref().and_then(|i| i.get(*sel)).cloned() {
+                        Some(i) if i.folder => {
+                            (*dir, *items) = (Some(i.path), None);
+                            fx.push(Effect::List(dir.clone()));
+                            true
+                        }
+                        Some(i) => {
+                            fx.push(Effect::AddApk(i.path));
+                            false
+                        }
+                        None => true,
+                    },
+                    _ => true,
+                }
+            }
+            Modal::Info { .. } => !matches!(n, Nav::Back | Nav::Select | Nav::Menu),
         };
         if keep {
             self.modal = Some(modal);
@@ -528,16 +710,43 @@ impl Core {
         true
     }
 
-    fn typed_address(text: &mut String, out: &Out, fx: &mut Vec<Effect>) -> bool {
+    fn typed_entry(&mut self, what: &Entry, text: &mut String, out: &Out, fx: &mut Vec<Effect>) -> bool {
         match out {
             Out::Text(t) => text.push_str(t),
             Out::Backspace => drop(text.pop()),
-            Out::Done => {
-                if let Some(u) = to_url(text) {
-                    fx.push(Effect::Browse(u));
+            Out::Done => match what {
+                Entry::Browse => {
+                    fx.extend(to_url(text).map(Effect::Browse));
+                    return false;
                 }
-                return false;
-            }
+                Entry::AppAddress => match to_address(text) {
+                    Some(url) => {
+                        let name = name_for(&url);
+                        self.ask(Entry::AppName { url }, &name);
+                        return false;
+                    }
+                    None if text.trim().is_empty() => return false,
+                    None => fx.push(Effect::Say("That is not a web address. It should look like example.com")),
+                },
+                Entry::AppName { url } => {
+                    let name = if text.trim().is_empty() { name_for(url) } else { text.trim().to_string() };
+                    let used = |id: &str| self.prefs.apps.iter().any(|a| a.id == id);
+                    let id = (1..).map(|n| format!("web-{n}")).find(|id| !used(id)).unwrap_or_default();
+                    self.add_app(AppEntry { id: id.clone(), name, kind: AppKind::Web { url: url.clone(), controls: Default::default(), tv: false } });
+                    fx.extend([Effect::SavePrefs, Effect::FetchIcon(id)]);
+                    return false;
+                }
+                Entry::Rename(id) => {
+                    let name = text.trim();
+                    if let Some(a) = self.prefs.apps.iter_mut().find(|a| a.id == *id)
+                        && !name.is_empty()
+                    {
+                        a.name = name.into();
+                        fx.push(Effect::SavePrefs);
+                    }
+                    return false;
+                }
+            },
             Out::Cancel => return false,
             Out::None => {}
         }
@@ -550,7 +759,7 @@ impl Core {
         let Some(mut m) = self.modal.take() else { return fx };
         let keep = match &mut m {
             Modal::Search { .. } => self.typed_search(&out),
-            Modal::Address { text, .. } => Self::typed_address(text, &out, &mut fx),
+            Modal::Entry { text, what, .. } => self.typed_entry(what, text, &out, &mut fx),
             _ => true,
         };
         if keep {
@@ -560,7 +769,7 @@ impl Core {
     }
 
     pub fn typing(&self) -> bool {
-        matches!(self.modal, Some(Modal::Search { .. } | Modal::Address { .. }))
+        matches!(self.modal, Some(Modal::Search { .. } | Modal::Entry { .. }))
     }
 
     /// Adds the bookmark, or removes it if it is already there.
@@ -607,6 +816,29 @@ pub fn to_url(text: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
+    to_address(t).or_else(|| Some(format!("https://duckduckgo.com/?q={}", crate::data::enc(t))))
+}
+
+/// A first guess at a web app's name: "https://music.example.co.uk/x" gives "Example".
+fn name_for(url: &str) -> String {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return host;
+    }
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 1 {
+        parts.pop();
+    }
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.len() <= 3) {
+        parts.pop();
+    }
+    let mut c = parts.last().unwrap_or(&"").chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Reads text as a web address, adding "https://" where it is missing.
+fn to_address(text: &str) -> Option<String> {
+    let t = text.trim();
     if let Ok(u) = url::Url::parse(t)
         && matches!(u.scheme(), "http" | "https")
     {
@@ -621,7 +853,7 @@ pub fn to_url(text: &str) -> Option<String> {
             return Some(u.into());
         }
     }
-    Some(format!("https://duckduckgo.com/?q={}", crate::data::enc(t)))
+    None
 }
 
 pub fn demo_games() -> Vec<Game> {
@@ -673,7 +905,9 @@ mod tests {
         press(&mut c, &[Select]);
         assert!(c.typing());
         press(&mut c, &[Back, Back, Right, Down, Select]);
-        assert!(matches!(c.modal, Some(Modal::Address { .. })), "{:?} {:?}", c.tab, c.modal);
+        assert!(matches!(c.modal, Some(Modal::Entry { what: Entry::AppAddress, .. })));
+        press(&mut c, &[Back, Up, Right, Down, Select]);
+        assert!(matches!(c.modal, Some(Modal::Entry { what: Entry::Browse, .. })), "{:?} {:?}", c.tab, c.modal);
         press(&mut c, &[Back, Up, Right, Down]);
         assert_eq!(c.tab, Tab::Settings);
         assert_eq!(press(&mut c, &[Down, Select]), [Effect::SignIn(Store::Epic)]);
@@ -758,6 +992,59 @@ mod tests {
                 }
                 c.focused();
             }
+        }
+    }
+
+    #[test]
+    fn adds_changes_and_removes_a_web_app() {
+        let mut c = core();
+        c.set_tab(Tab::Apps);
+        c.nav(Select);
+        c.typed(Out::Text("not an address".into()));
+        assert!(matches!(c.typed(Out::Done)[..], [Effect::Say(_)]) && c.modal.is_some());
+        press(&mut c, &[Back, Select]);
+        c.typed(Out::Text("www.plex.tv/web".into()));
+        assert_eq!(c.typed(Out::Done), []);
+        assert!(matches!(&c.modal, Some(Modal::Entry { text, .. }) if text == "Plex"));
+        assert_eq!(c.typed(Out::Done), [Effect::SavePrefs, Effect::FetchIcon("web-1".into())]);
+        assert_eq!(c.nav(X), [Effect::OpenApp("web-1".into())]);
+        press(&mut c, &[Select, Down, Select, Down, Select]);
+        let web = AppKind::Web { url: "https://www.plex.tv/web".into(), controls: crate::data::Controls::Keys, tv: true };
+        assert_eq!(c.find_app("web-1").unwrap().kind, web);
+        // Rename, then remove. Removing asks first and starts on "Cancel".
+        press(&mut c, &[Down, Select]);
+        c.typed(Out::Text("!".into()));
+        c.typed(Out::Done);
+        assert_eq!(c.find_app("web-1").unwrap().name, "Plex!");
+        press(&mut c, &[Select, Down, Down, Down, Down, Select, Select]);
+        assert!(c.find_app("web-1").is_some());
+        let fx = press(&mut c, &[Select, Down, Down, Down, Down, Select, Right, Select]);
+        assert!(matches!(&fx[..], [Effect::SavePrefs, Effect::RemoveApp(a)] if a.name == "Plex!"));
+        assert!(c.find_app("web-1").is_none() && c.app < c.prefs.apps.len() + APP_ADD.len());
+    }
+
+    #[test]
+    fn chooses_an_apk() {
+        let mut c = core();
+        c.set_tab(Tab::Apps);
+        assert_eq!(press(&mut c, &[Right, Select]), [Effect::PickApk]);
+        c.modal = Some(Modal::Files { dir: None, items: None, sel: 0 });
+        assert_eq!(c.nav(Select), [], "nothing to choose while reading");
+        let item = |n: &str, folder| Item { name: n.into(), path: PathBuf::from("/couch-test").join(n), folder };
+        c.listed(None, vec![item("sub", true)]);
+        let sub = Some(PathBuf::from("/couch-test/sub"));
+        assert_eq!(c.nav(Select), [Effect::List(sub.clone())]);
+        c.listed(None, vec![item("late.apk", false)]); // an answer for a folder already left
+        assert!(matches!(&c.modal, Some(Modal::Files { items: None, .. })));
+        c.listed(sub, vec![item("a.apk", false), item("b.apk", false)]);
+        assert_eq!(press(&mut c, &[Down, Select]), [Effect::AddApk("/couch-test/b.apk".into())]);
+        assert!(c.modal.is_none());
+    }
+
+    #[test]
+    fn app_names() {
+        for (u, n) in [("https://www.youtube.com/tv", "Youtube"), ("https://play.bbc.co.uk", "Bbc"), ("http://10.0.0.2:8096/", "10.0.0.2"), ("http://localhost/", "Localhost")] {
+            assert_eq!(name_for(u), n);
         }
     }
 

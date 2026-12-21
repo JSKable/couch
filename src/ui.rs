@@ -1,10 +1,11 @@
 //! The launcher window: draws `Core` and carries out its effects.
 
 use crate::{
+    apps,
     art,
-    browser::FromBrowser,
+    browser::{FromBrowser, Opts},
     core::*,
-    data::{self, Game, Store, Tokens},
+    data::{self, AppEntry, AppKind, Game, Store, Tokens},
     input::{Nav, Pad, key_to_nav},
     launch, osk::{Key, Osk, Out},
     store::{self, steam},
@@ -29,6 +30,13 @@ pub enum Msg {
     SignedIn(Store, Result<data::Token, String>),
     Browser(FromBrowser),
     BrowserClosed(Option<String>),
+    /// Start has been held for a second.
+    StartHeld,
+    Icon(String),
+    Listed(Option<std::path::PathBuf>, Vec<apps::Item>),
+    ApkAdded(Result<AppEntry, String>),
+    AndroidOpened(Result<(), String>),
+    AppRemoved(Result<(), String>),
 }
 
 enum Art {
@@ -55,6 +63,10 @@ pub struct Ui {
     browser_open: bool,
     steam_cancel: Option<Arc<AtomicBool>>,
     syncing: usize,
+    /// A slow job, shown at the top.
+    working: Option<String>,
+    /// An Android app was opened and may still be in front.
+    android_open: bool,
     autostart: bool,
     toast: Option<(String, bool, Instant)>,
     /// Input is ignored until then, while a game is starting.
@@ -128,7 +140,11 @@ impl Ui {
             let mut pad = Pad::new();
             let mut name = None;
             loop {
-                for n in pad.poll(true).nav {
+                let f = pad.poll(true);
+                if f.start_held {
+                    let _ = pad_tx.unbounded_send(Msg::StartHeld);
+                }
+                for n in f.nav {
                     if pad_tx.unbounded_send(Msg::Nav(n)).is_err() {
                         return;
                     }
@@ -165,11 +181,16 @@ impl Ui {
         focus.focus(window, cx);
         let mut ui = Ui {
             core: Core::new(games, prefs, signed_in), tokens, demo, focus, font: pick_font(cx), tx, pad: None, pad_hints: false,
-            browser_open: false, steam_cancel: None, syncing: 0, autostart: launch::autostart(), toast: None,
+            browser_open: false, steam_cancel: None, syncing: 0, working: None, android_open: false, autostart: launch::autostart(), toast: None,
             busy_until: None, art: HashMap::new(), loading: 0, frame: 0, anim: HashMap::new(),
             last_frame: Instant::now(), hero: None, hero_shown: None, hero_old: None,
         };
         ui.sync(&Store::ALL);
+        for a in ui.core.prefs.apps.clone() {
+            if matches!(a.kind, AppKind::Web { .. }) && !apps::icon_file(&a.id).is_file() {
+                ui.effect(Effect::FetchIcon(a.id), window, cx);
+            }
+        }
         ui
     }
 
@@ -215,6 +236,7 @@ impl Ui {
             Msg::Nav(n) => {
                 // The controller reports to every program, so ignore it while a game or the browser is in front.
                 if window.is_window_active() && !self.browser_open {
+                    self.android_open = false;
                     self.pad_hints = true;
                     self.press(n, window, cx);
                 }
@@ -282,6 +304,43 @@ impl Ui {
             }
             // `run_child` turns this into the error in `BrowserClosed`.
             Msg::Browser(FromBrowser::Error(_)) => {}
+            Msg::StartHeld => {
+                if self.android_open && !window.is_window_active() {
+                    self.android_open = false;
+                    std::thread::spawn(apps::stop);
+                    window.activate_window();
+                }
+            }
+            Msg::Icon(id) => {
+                // Dropped, so that the next frame loads the new one.
+                self.art.remove(&format!("a:{id}"));
+            }
+            Msg::Listed(dir, items) => self.core.listed(dir, items),
+            Msg::ApkAdded(r) => {
+                self.working = None;
+                match r {
+                    Ok(a) => {
+                        self.art.remove(&format!("a:{}", a.id));
+                        self.toast(if cfg!(windows) { format!("BlueStacks is installing {}", a.name) } else { format!("{} is installed", a.name) }, false, cx);
+                        self.core.add_app(a);
+                        self.effect(Effect::SavePrefs, window, cx);
+                    }
+                    Err(e) => self.core.modal = Some(Modal::Info { title: "The app was not added".into(), text: e }),
+                }
+            }
+            Msg::AndroidOpened(r) => {
+                self.working = None;
+                match r {
+                    Ok(()) => self.android_open = true,
+                    Err(e) => self.toast(e, true, cx),
+                }
+            }
+            Msg::AppRemoved(r) => {
+                self.working = None;
+                if let Err(e) = r {
+                    self.toast(format!("Removed from Couch, but Android kept it: {e}"), true, cx);
+                }
+            }
             Msg::BrowserClosed(error) => {
                 self.browser_open = false;
                 window.activate_window();
@@ -362,9 +421,66 @@ impl Ui {
                     Err(e) => self.toast(e.to_string(), true, cx),
                 }
             }
-            Effect::Browse(url) => self.browser(vec!["--browser".into(), url]),
+            Effect::Browse(url) => self.browser(Opts { url: Some(url), ..Opts::default() }),
+            Effect::OpenApp(id) => self.open_app(&id, cx),
+            Effect::FetchIcon(id) => {
+                let Some(AppKind::Web { url, .. }) = self.core.find_app(&id).map(|a| a.kind.clone()) else { return };
+                if !self.demo {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || apps::fetch_web_icon(&id, &url) && tx.unbounded_send(Msg::Icon(id)).is_ok());
+                }
+            }
+            Effect::PickApk => {
+                if let Some(text) = apps::android_missing() {
+                    self.core.modal = Some(Modal::Info { title: "Android apps".into(), text: text.into() });
+                } else if self.working.is_some() {
+                    self.toast("Wait for the current app to finish", true, cx);
+                } else {
+                    self.core.modal = Some(Modal::Files { dir: None, items: None, sel: 0 });
+                    self.effect(Effect::List(None), window, cx);
+                }
+            }
+            Effect::List(dir) => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let items = dir.as_deref().map_or_else(apps::places, apps::list);
+                    tx.unbounded_send(Msg::Listed(dir, items))
+                });
+            }
+            Effect::AddApk(path) => {
+                let tx = self.tx.clone();
+                self.working = Some("Installing the app…".into());
+                std::thread::spawn(move || {
+                    let add = || {
+                        let a = apps::read_apk(&path)?;
+                        apps::install(&path, &a.id)?;
+                        anyhow::Ok(a)
+                    };
+                    tx.unbounded_send(Msg::ApkAdded(add().map_err(|e| e.to_string())))
+                });
+            }
+            Effect::RemoveApp(a) => {
+                let _ = std::fs::remove_file(apps::icon_file(&a.id));
+                self.art.remove(&format!("a:{}", a.id));
+                if let AppKind::Android { package } = a.kind {
+                    if cfg!(windows) {
+                        self.toast("Removed from Couch. To uninstall it, use BlueStacks.", false, cx);
+                    }
+                    let tx = self.tx.clone();
+                    self.working = Some(format!("Removing {}…", a.name));
+                    std::thread::spawn(move || tx.unbounded_send(Msg::AppRemoved(apps::remove(&package).map_err(|e| e.to_string()))));
+                }
+            }
+            Effect::AboutVideo => {
+                let text = match crate::browser::protected_video() {
+                    Some(b) => format!("Netflix and other sites with protected video play in Couch’s browser, using {b} on this computer. Some sites limit the picture quality on computers."),
+                    None => "Netflix and similar sites need Widevine, which only some browsers may include. Install Google Chrome, and Couch will use it for its own browser automatically.".into(),
+                };
+                self.core.modal = Some(Modal::Info { title: "Protected video".into(), text });
+            }
+            Effect::Say(t) => self.toast(t, true, cx),
             Effect::SignIn(Store::Steam) => self.steam_sign_in(),
-            Effect::SignIn(s) => self.browser(vec!["--sign-in".into(), s.id().into()]),
+            Effect::SignIn(s) => self.browser(Opts { sign_in: Some(s), ..Opts::default() }),
             Effect::CancelSteam => {
                 if let Some(c) = self.steam_cancel.take() {
                     c.store(true, Ordering::Relaxed);
@@ -434,8 +550,29 @@ impl Ui {
         });
     }
 
+    fn open_app(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(a) = self.core.find_app(id).cloned() else { return };
+        match a.kind {
+            AppKind::Web { url, controls, tv } => self.browser(Opts { url: Some(url), app: Some(a.name), controls, tv, sign_in: None }),
+            AppKind::Android { package } => {
+                if self.working.is_some() {
+                    return;
+                }
+                if let Some(t) = apps::android_missing() {
+                    self.core.modal = Some(Modal::Info { title: "Android apps".into(), text: t.into() });
+                    return;
+                }
+                self.working = Some(format!("Starting {}…", a.name));
+                self.toast(if self.pad.is_some() { "Hold Start on the controller to come back to Couch" } else { "Starting Android" }, false, cx);
+                let tx = self.tx.clone();
+                std::thread::spawn(move || tx.unbounded_send(Msg::AndroidOpened(apps::launch(&package).map_err(|e| e.to_string()))));
+            }
+        }
+    }
+
     /// Runs the browser as a second process and listens to what it prints.
-    fn browser(&mut self, args: Vec<String>) {
+    fn browser(&mut self, o: Opts) {
+        let args = o.to_args();
         self.browser_open = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -456,14 +593,31 @@ impl Ui {
             };
         }
         let url = if hero { g.hero.clone().or(g.cover.clone()) } else { g.cover.clone() }?;
+        let id = g.id();
+        self.load_art(key, move || art::load(&id, &url, hero), cx);
+        None
+    }
+
+    fn icon(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = format!("a:{id}");
+        if let Some(s) = self.art.get_mut(&key) {
+            s.used = self.frame;
+            return if let Art::Ready(i) = &s.art { Some(i.clone()) } else { None };
+        }
+        let id = id.to_string();
+        self.load_art(key, move || art::icon(&id), cx);
+        None
+    }
+
+    /// Loads an image in the background, for a later frame.
+    fn load_art(&mut self, key: String, load: impl FnOnce() -> Option<Arc<RenderImage>> + Send + 'static, cx: &mut Context<Self>) {
         // Drawing again when one finishes picks up the rest.
         if self.loading >= 6 {
-            return None;
+            return;
         }
         self.loading += 1;
         self.art.insert(key.clone(), Slot { art: Art::Loading, used: self.frame });
-        let id = g.id();
-        let rx = blocking(move || art::load(&id, &url, hero));
+        let rx = blocking(load);
         cx.spawn(async move |this, cx| {
             let img = rx.await.ok().flatten();
             let _ = this.update(cx, |ui, cx| {
@@ -474,12 +628,11 @@ impl Ui {
             });
         })
         .detach();
-        None
     }
 
     /// Frees images that have not been on screen for longest, in memory and on the GPU.
     fn trim_art(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (prefix, max) in [("c:", 120), ("h:", 4)] {
+        for (prefix, max) in [("c:", 120), ("h:", 4), ("a:", 80)] {
             let mut v: Vec<(u64, String)> = self
                 .art
                 .iter()
@@ -518,8 +671,8 @@ impl Ui {
 
 // ---- Drawing ----
 
-fn title_colour(g: &Game) -> Hsla {
-    let h = g.title.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+fn title_colour(title: &str) -> Hsla {
+    let h = title.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     hsla((h % 360) as f32 / 360., 0.42, 0.34, 1.)
 }
 
@@ -555,7 +708,7 @@ impl Ui {
     fn tile(&mut self, s: S, i: usize, (w, h): (f32, f32), focused: bool, cx: &mut Context<Self>) -> Div {
         let g = self.core.games[i].clone();
         let img = self.art(&g, false, cx);
-        let c = title_colour(&g);
+        let c = title_colour(&g.title);
         let plain = img.is_none();
         div()
             .relative()
@@ -753,8 +906,97 @@ impl Ui {
             .child(grid)
     }
 
+    fn apps(&mut self, s: S, (vw, vh): (f32, f32), dt: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        const TOP: f32 = 250.;
+        let gap = 32.;
+        let w = (vw - 180. - gap * (APP_COLS - 1) as f32) / APP_COLS as f32;
+        let (h, view) = (w * 0.98, vh - TOP - 80.);
+        let list = self.core.prefs.apps.clone();
+        let rows = (list.len() + APP_ADD.len()).div_ceil(APP_COLS) as f32;
+        let row = (self.core.app / APP_COLS) as f32;
+        let max = (rows * (h + gap) + 30. - view).max(0.);
+        let scroll = self.ease("apps", ((row - 1.) * (h + gap)).clamp(0., max), dt, window, cx);
+        let mut grid = div().absolute().left_0().right_0().top(s.p(TOP)).bottom_0().overflow_hidden();
+        for k in 0..list.len() + APP_ADD.len() {
+            let (x, y) = ((k % APP_COLS) as f32, (k / APP_COLS) as f32);
+            let focused = k == self.core.app && !self.core.on_tabs;
+            let (name, picture, sub) = match k.checked_sub(APP_ADD.len()).map(|i| &list[i]) {
+                None => {
+                    let plus = div().size(s.p(110.)).rounded(s.p(26.)).bg(rgb(RAISED)).flex().items_center().justify_center()
+                        .text_size(s.p(76.)).text_color(rgb(ACCENT)).child("+");
+                    (APP_ADD[k].to_string(), plus, if k == 0 { "Any website" } else { "From an APK file" }.to_string())
+                }
+                Some(a) => {
+                    let sub = match &a.kind {
+                        AppKind::Android { .. } => "Android".into(),
+                        AppKind::Web { url, .. } => url::Url::parse(url).ok()
+                            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_default(),
+                    };
+                    let letter = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                    let picture = div().size(s.p(110.)).rounded(s.p(26.)).overflow_hidden().map(|d| match self.icon(&a.id, cx) {
+                        Some(i) => d.child(img_el(i).size_full().object_fit(ObjectFit::Contain).rounded(s.p(26.))),
+                        None => d.bg(title_colour(&a.name)).flex().items_center().justify_center()
+                            .text_size(s.p(62.)).font_weight(FontWeight::BOLD).child(letter),
+                    });
+                    (a.name.clone(), picture, sub)
+                }
+            };
+            grid = grid.child(
+                card(s, focused).absolute().left(s.p(90. + x * (w + gap))).top(s.p(16. + y * (h + gap) - scroll))
+                    .w(s.p(w)).h(s.p(h)).p(s.p(14.)).flex().flex_col().items_center().justify_center().gap(s.p(6.))
+                    .child(picture)
+                    .child(div().mt(s.p(12.)).max_w_full().text_size(s.p(25.)).font_weight(FontWeight::BOLD).truncate().child(name))
+                    .child(div().max_w_full().text_size(s.p(21.)).text_color(rgb(DIM)).truncate().child(sub))
+                    .id(("app", k)).on_click(Self::click(cx, move |c| {
+                        c.on_tabs = false;
+                        c.app = k;
+                    })),
+            );
+        }
+        div().size_full().relative()
+            .child(div().absolute().left(s.p(90.)).top(s.p(160.)).text_size(s.p(40.)).font_weight(FontWeight::BOLD).child("Apps"))
+            .child(grid)
+    }
+
+    fn files(&self, s: S, dir: Option<std::path::PathBuf>, items: Option<Vec<apps::Item>>, sel: usize, cx: &mut Context<Self>) -> Div {
+        const SHOWN: usize = 7;
+        let place = dir.map_or("Where is the APK file?".to_string(), |d| {
+            // Paths in the home folder read better from there.
+            let near = dirs::home_dir().and_then(|h| d.strip_prefix(&h).map(|p| std::path::Path::new("~").join(p)).ok());
+            near.unwrap_or(d).display().to_string()
+        });
+        let n = items.as_ref().map_or(0, Vec::len);
+        let note = match &items {
+            None => "Reading…",
+            Some(i) if i.is_empty() => "There are no folders or APK files here. Press Back to go up.",
+            _ => "",
+        };
+        let first = sel.saturating_sub(SHOWN / 2).min(n.saturating_sub(SHOWN));
+        let mut list = div().h(s.p(SHOWN as f32 * 82. - 10.)).flex().flex_col().gap(s.p(10.))
+            .when(!note.is_empty(), |d| d.child(div().text_size(s.p(26.)).text_color(rgb(DIM)).child(note)));
+        for (i, item) in items.into_iter().flatten().enumerate().skip(first).take(SHOWN) {
+            let label = if item.folder { format!("{} ›", item.name) } else { item.name };
+            list = list.child(
+                div().h(s.p(72.)).px(s.p(28.)).rounded(s.p(14.)).flex().items_center().justify_between().gap(s.p(20.)).text_size(s.p(27.)).bg(rgb(RAISED))
+                    .when(i == sel, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).font_weight(FontWeight::BOLD))
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(!item.folder, |d| d.child(div().text_size(s.p(22.)).child("Install")))
+                    .id(("file", i)).on_click(Self::click(cx, move |c| {
+                        if let Some(Modal::Files { sel, .. }) = &mut c.modal {
+                            *sel = i;
+                        }
+                    })),
+            );
+        }
+        panel(s).w(s.p(1100.)).gap(s.p(12.))
+            .child(div().text_size(s.p(40.)).font_weight(FontWeight::BOLD).child("Add Android app"))
+            .child(div().mb(s.p(14.)).text_size(s.p(24.)).text_color(rgb(DIM)).truncate().child(place))
+            .child(list)
+            .child(div().h(s.p(30.)).text_size(s.p(22.)).text_color(rgb(DIM)).child(if n > SHOWN { format!("{} of {n}", sel + 1) } else { String::new() }))
+    }
+
     fn settings(&mut self, s: S, cx: &mut Context<Self>) -> Div {
-        let mut list = div().absolute().left(s.p(90.)).top(s.p(170.)).w(s.p(1100.)).flex().flex_col().gap(s.p(16.));
+        let mut list = div().absolute().left(s.p(90.)).top(s.p(170.)).w(s.p(1100.)).flex().flex_col().gap(s.p(14.));
         for (i, item) in Setting::ALL.iter().enumerate() {
             let (title, value) = match item {
                 Setting::Account(st) => (
@@ -765,12 +1007,16 @@ impl Ui {
                     "Refresh library".into(),
                     if self.syncing > 0 { "Refreshing…".into() } else { format!("{} games", self.core.games.len()) },
                 ),
+                Setting::Video => (
+                    "Protected video (Netflix and others)".into(),
+                    crate::browser::protected_video().map_or("Needs Google Chrome".into(), |b| format!("Ready, using {b}")),
+                ),
                 Setting::Autostart => ("Open Couch when I sign in to this computer".into(), if self.autostart { "On" } else { "Off" }.into()),
                 Setting::Power => ("Power".into(), "Sleep, restart, shut down or exit".into()),
             };
             let focused = i == self.core.setting && !self.core.on_tabs;
             list = list.child(
-                card(s, focused).h(s.p(108.)).px(s.p(32.)).flex().items_center().justify_between()
+                card(s, focused).h(s.p(100.)).px(s.p(32.)).flex().items_center().justify_between()
                     .child(div().text_size(s.p(30.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_size(s.p(25.)).text_color(rgb(DIM)).child(value))
                     .id(("set", i)).on_click(Self::click(cx, move |c| {
@@ -809,7 +1055,9 @@ impl Ui {
         let clock = chrono::Local::now().format("%H:%M").to_string();
         div().absolute().left(s.p(64.)).right(s.p(90.)).top(s.p(44.)).flex().items_center().justify_between().child(tabs).child(
             div().flex().items_center().gap(s.p(28.)).text_size(s.p(28.))
-                .when(self.syncing > 0, |d| d.child(div().text_size(s.p(23.)).text_color(rgb(DIM)).child("Updating library…")))
+                .when_some(self.working.clone().or((self.syncing > 0).then(|| "Updating library…".into())), |d, t| {
+                    d.child(div().text_size(s.p(23.)).text_color(rgb(DIM)).child(t))
+                })
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(clock)),
         )
     }
@@ -827,6 +1075,9 @@ impl Ui {
         } else if c.modal.is_none() {
             if matches!(c.tab, Tab::Home | Tab::Library) && !c.on_tabs && !c.on_filters {
                 h.push(("X", "", "Play now"));
+            }
+            if c.tab == Tab::Apps && !c.on_tabs && c.app >= APP_ADD.len() {
+                h.push(("X", "", "Open now"));
             }
             h.extend([("Y", "", "Search"), ("LB RB", "", "Switch tab"), ("Start", "Menu", "Power")]);
         }
@@ -870,7 +1121,7 @@ impl Ui {
                         .when(on, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).font_weight(FontWeight::BOLD))
                         .child(key.label())
                         .id(("key", r * 16 + k)).on_click(Self::click(cx, move |c| {
-                            if let Some(Modal::Search { osk } | Modal::Address { osk, .. }) = &mut c.modal {
+                            if let Some(Modal::Search { osk } | Modal::Entry { osk, .. }) = &mut c.modal {
                                 (osk.row, osk.col) = (r, k);
                             }
                         })),
@@ -887,7 +1138,7 @@ impl Ui {
             .child(div().mb(s.p(14.)).text_size(s.p(24.)).text_color(rgb(DIM)).child(sub));
         for (i, t) in items.into_iter().enumerate() {
             d = d.child(button(s, &t, i == sel).id(("menu", i)).on_click(Self::click(cx, move |c| {
-                if let Some(Modal::Game { sel, .. } | Modal::Power { sel }) = &mut c.modal {
+                if let Some(Modal::Game { sel, .. } | Modal::Power { sel } | Modal::App { sel, .. }) = &mut c.modal {
                     *sel = i;
                 }
             })));
@@ -905,12 +1156,34 @@ impl Ui {
                 let items = self.core.actions(&id).into_iter().map(|a| a.1.to_string()).collect();
                 self.menu(s, g.title, sub, items, sel, cx)
             }
+            Modal::App { id, sel } => {
+                let a = self.core.find_app(&id)?.clone();
+                let sub = match &a.kind {
+                    AppKind::Web { url, .. } => url.clone(),
+                    AppKind::Android { package } => package.clone(),
+                };
+                let items = self.core.app_actions(&id).into_iter().map(|a| a.1).collect();
+                self.menu(s, a.name, sub, items, sel, cx)
+            }
+            Modal::Files { dir, items, sel } => self.files(s, dir, items, sel, cx),
+            Modal::Info { title, text } => panel(s).w(s.p(860.)).gap(s.p(20.))
+                .child(div().text_size(s.p(38.)).font_weight(FontWeight::BOLD).child(title))
+                .child(div().text_size(s.p(27.)).line_height(s.p(40.)).text_color(rgb(DIM)).child(text))
+                .child(div().mt(s.p(10.)).flex().child(button(s, "OK", true).id("ok").on_click(Self::click(cx, |_| {})))),
             Modal::Power { sel } => self.menu(s, "Power".into(), String::new(), POWER_ITEMS.map(String::from).to_vec(), sel, cx),
             Modal::Confirm { ask, yes } => {
                 let (q, detail, go) = match ask {
                     Ask::Power(launch::Power::Restart) => ("Restart this computer?".into(), "Anything unsaved in other programs may be lost.", "Restart"),
                     Ask::Power(_) => ("Shut down this computer?".into(), "Anything unsaved in other programs may be lost.", "Shut down"),
                     Ask::SignOut(st) => (format!("Sign out of {}?", st.name()), "Installed games stay in your library.", "Sign out"),
+                    Ask::RemoveApp(id) => {
+                        let a = self.core.find_app(&id)?;
+                        let detail = match a.kind {
+                            AppKind::Android { .. } if !cfg!(windows) => "This also uninstalls it from Android, with its data.",
+                            _ => "You can add it again at any time.",
+                        };
+                        (format!("Remove {}?", a.name), detail, "Remove")
+                    }
                 };
                 let mut row = div().mt(s.p(20.)).flex().gap(s.p(16.));
                 for (i, t) in ["Cancel", go].into_iter().enumerate() {
@@ -932,9 +1205,13 @@ impl Ui {
                         Some(u) => d.child(qr(&u)),
                         None => d.text_color(rgb(BG)).text_size(s.p(26.)).child("Getting a code…"),
                     })),
-            Modal::Search { ref osk } | Modal::Address { ref osk, .. } => {
+            Modal::Search { ref osk } | Modal::Entry { ref osk, .. } => {
                 let (hint, text) = match &m {
-                    Modal::Address { text, .. } => ("Address or search words", text.clone()),
+                    Modal::Entry { text, what, .. } => (match what {
+                        Entry::Browse => "Address or search words",
+                        Entry::AppAddress => "The website’s address, such as plex.tv",
+                        Entry::AppName { .. } | Entry::Rename(_) => "Name",
+                    }, text.clone()),
                     _ => ("Search your games", self.core.query.clone()),
                 };
                 let empty = text.is_empty();
@@ -984,7 +1261,7 @@ impl Ui {
         let layer = |i: Arc<RenderImage>, o: f32| {
             div().absolute().top_0().right_0().w(relative(1.)).h(s.p(820.)).opacity(o).child(img_el(i).size_full().object_fit(ObjectFit::Cover))
         };
-        let tint = game.as_ref().map_or(rgb(0x1a2333).into(), |g| title_colour(g).blend(black().opacity(0.35)));
+        let tint = game.as_ref().map_or(rgb(0x1a2333).into(), |g| title_colour(&g.title).blend(black().opacity(0.35)));
         let base: Hsla = rgb(BG).into();
         let show = game.is_some();
         div().absolute().inset_0().bg(linear_gradient(180., linear_color_stop(tint, 0.), linear_color_stop(base, 0.75)))
@@ -1061,6 +1338,7 @@ impl Render for Ui {
         let page = match self.core.tab {
             Tab::Home => self.home(s, vw, dt, window, cx),
             Tab::Library => self.library(s, (vw, vh), dt, window, cx),
+            Tab::Apps => self.apps(s, (vw, vh), dt, window, cx),
             Tab::Web => self.web(s, (vw, vh), dt, window, cx),
             Tab::Settings => self.settings(s, cx),
         };

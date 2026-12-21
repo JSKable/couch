@@ -32,6 +32,11 @@ pub fn load(id: &str, url: &str, hero: bool) -> Option<Arc<RenderImage>> {
     Some(to_gpui(img))
 }
 
+/// An app's icon from disk.
+pub fn icon(id: &str) -> Option<Arc<RenderImage>> {
+    fs::read(crate::apps::icon_file(id)).ok().and_then(|b| image::load_from_memory(&b).ok()).map(to_gpui)
+}
+
 /// gpui wants BGRA.
 fn to_gpui(img: DynamicImage) -> Arc<RenderImage> {
     let mut b = img.into_rgba8();

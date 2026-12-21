@@ -1,13 +1,14 @@
 //! Linux: WebKitGTK. Input is delivered to the page as real GTK events, which works
 //! the same on X11 and Wayland and also reaches embedded frames.
 
-use super::{Ev, KeyIn};
+use super::{Ev, KeyIn, state::PageKey};
 use crate::input::{Nav, key_to_nav};
 use anyhow::{Context, Result};
 use gdk::ffi as g;
 use gtk::{gdk, glib::translate::{FromGlibPtrFull, ToGlibPtr}, prelude::*};
 use std::{cell::Cell, rc::Rc};
 use tao::{event_loop::EventLoopProxy, platform::unix::WindowExtUnix, window::Window};
+use webkit2gtk::WebViewExt;
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 pub struct Sys {
@@ -53,6 +54,18 @@ pub fn build(window: &Window, page: WebViewBuilder, bar: WebViewBuilder, proxy: 
     let bar = bar.build_gtk(&bar_box)?;
     bar.webview().set_can_focus(false);
     vbox.show_all();
+    for full in [true, false] {
+        let proxy = proxy.clone();
+        let tell = move |_: &webkit2gtk::WebView| {
+            let _ = proxy.send_event(Ev::Full(full));
+            false // lets WebKit carry on as usual
+        };
+        if full {
+            view.webview().connect_enter_fullscreen(tell);
+        } else {
+            view.webview().connect_leave_fullscreen(tell);
+        }
+    }
 
     let keep = Rc::new(Cell::new((false, false)));
     let win = window.gtk_window().clone();
@@ -141,9 +154,13 @@ impl Sys {
         if h != self.bar_height {
             self.bar_height = h;
             self.bar_box.set_size_request(-1, h);
+            self.bar_box.set_visible(h > 0);
         }
         let s = (self.window_size().1 / 1080. * 34.).round() as i32;
         self.cursor.set_size_request(s, s * 26 / 24);
+    }
+    pub fn show_cursor(&self, show: bool) {
+        self.cursor.set_visible(show);
     }
     pub fn move_cursor(&self, view: &WebView, (x, y): (f64, f64)) {
         self.cursor.set_margin_start(x as i32);
@@ -191,8 +208,17 @@ impl Sys {
             self.keyval(view, unsafe { g::gdk_unicode_to_keyval(c as u32) });
         }
     }
-    pub fn key(&self, view: &WebView, enter: bool) {
-        self.keyval(view, if enter { g::GDK_KEY_Return as u32 } else { g::GDK_KEY_BackSpace as u32 });
+    pub fn key(&self, view: &WebView, k: PageKey) {
+        let v = match k {
+            PageKey::Enter => g::GDK_KEY_Return,
+            PageKey::Backspace => g::GDK_KEY_BackSpace,
+            PageKey::Escape => g::GDK_KEY_Escape,
+            PageKey::Up => g::GDK_KEY_Up,
+            PageKey::Down => g::GDK_KEY_Down,
+            PageKey::Left => g::GDK_KEY_Left,
+            PageKey::Right => g::GDK_KEY_Right,
+        };
+        self.keyval(view, v as u32);
     }
 
     fn keyval(&self, view: &WebView, keyval: u32) {

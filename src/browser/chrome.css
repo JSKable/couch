@@ -1,0 +1,3 @@
+.root{position:absolute;inset:auto 0 0 0}
+.cursor{position:absolute;left:0;top:0;width:calc(34*var(--u));display:none;filter:drop-shadow(0 calc(2*var(--u)) calc(3*var(--u)) rgba(0,0,0,.5))}
+.cursor svg{display:block;width:100%}

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod apps;
 mod art;
 mod browser;
 mod core;
@@ -16,6 +17,9 @@ couch                      Open the launcher
 couch --windowed           Open it in a window
 couch --demo               Use made-up games; no accounts, nothing is saved
 couch --browser [ADDRESS]  Open only the browser
+      --app NAME           ...as a web app, without address and bookmarks
+      --controls HOW       ...with pointer (default), keys or pad
+      --tv                 ...asking the site for its TV version
 couch --version            Show the version";
 
 fn main() {
@@ -25,9 +29,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => println!("{HELP}"),
         Some("--version") => println!("couch {}", env!("CARGO_PKG_VERSION")),
-        Some("--browser") => browser::run(args.get(1).cloned(), None),
-        Some("--sign-in") => match args.get(1).and_then(|s| data::Store::parse(s)) {
-            Some(s) => browser::run(None, Some(s)),
+        Some("--browser" | "--sign-in") => match browser::Opts::from_args(&args) {
+            Some(o) => browser::run(o),
             None => eprintln!("{HELP}"),
         },
         _ => ui::run(has("--demo"), has("--windowed")),

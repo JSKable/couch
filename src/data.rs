@@ -113,12 +113,57 @@ pub struct Bookmark {
     pub url: String,
 }
 
+/// What the remote and controller do inside a web page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Controls {
+    /// A pointer that jumps between links.
+    #[default]
+    Pointer,
+    /// Arrow keys, Enter and Escape, for sites made for TVs.
+    Keys,
+    /// The page reads the controller itself, as cloud gaming sites do.
+    Pad,
+}
+
+impl Controls {
+    pub const ALL: [Controls; 3] = [Controls::Pointer, Controls::Keys, Controls::Pad];
+    pub fn id(self) -> &'static str {
+        ["pointer", "keys", "pad"][self as usize]
+    }
+    pub fn name(self) -> &'static str {
+        ["Pointer", "TV keys", "Game controller"][self as usize]
+    }
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % 3]
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.id() == s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppKind {
+    /// `tv` asks the site for its TV version.
+    Web { url: String, controls: Controls, tv: bool },
+    Android { package: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: AppKind,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub favourites: HashSet<String>,
     pub hidden: HashSet<String>,
     pub bookmarks: Vec<Bookmark>,
+    pub apps: Vec<AppEntry>,
     /// When Couch last started a game, by game id.
     pub played: HashMap<String, u64>,
 }
@@ -130,6 +175,11 @@ impl Default for Prefs {
             favourites: Default::default(),
             hidden: Default::default(),
             played: Default::default(),
+            apps: vec![AppEntry {
+                id: "youtube-tv".into(),
+                name: "YouTube".into(),
+                kind: AppKind::Web { url: "https://www.youtube.com/tv".into(), controls: Controls::Keys, tv: true },
+            }],
             bookmarks: vec![
                 b("YouTube", "https://www.youtube.com"),
                 b("Twitch", "https://www.twitch.tv"),
@@ -168,7 +218,7 @@ pub fn dir() -> PathBuf {
 
 /// Writes through a temporary file, so a power cut cannot leave half a file.
 /// Files are readable by the current user only.
-fn write(name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write(name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let (path, tmp) = (dir().join(name), dir().join(format!("{name}.tmp")));
     let _ = fs::remove_file(&tmp);
     let mut o = fs::OpenOptions::new();

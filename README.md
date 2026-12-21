@@ -1,7 +1,7 @@
 # Couch
 
 A fullscreen game launcher for the TV, written in Rust with [gpui](https://gpui.rs). It puts your Steam, Epic Games and
-GOG libraries in one place, includes a web browser, and works from the sofa with a controller or an ordinary TV remote.
+GOG libraries in one place, adds your own web and Android apps, includes a web browser, and works from the sofa with a controller or an ordinary TV remote.
 
 Runs on Windows 10/11 and Linux (X11 and Wayland).
 
@@ -34,6 +34,36 @@ In the browser:
 
 The on-screen keyboard opens by itself when you click a text box.
 
+## Apps
+
+**Add web app** turns any website into a tile that opens without browser clutter. Its menu has:
+
+- **Controls: Pointer** for ordinary sites, **TV keys** for sites made for remotes (arrows, OK and Back go to the site), or
+  **Game controller** for sites that read the controller themselves, such as cloud gaming. To leave, hold OK, or hold Start on
+  the controller, and choose Close.
+- **Ask for the TV version**: some sites have one, such as `youtube.com/tv`, which is there from the start.
+
+**Add Android app** installs an APK file from Downloads, your home folder or a USB drive. A PC needs another program to run
+Android apps, which Couch controls for you:
+
+| | Program | Notes |
+| --- | --- | --- |
+| Linux | [Waydroid](https://waydro.id) | Set it up once first. It needs a Wayland session. |
+| Windows | [BlueStacks 5](https://www.bluestacks.com) | Open it once first. BlueStacks shows its own window while it installs. |
+
+To return from an Android app, hold Start on the controller. APKs that come in several parts (XAPK, APKM, APKS) are not
+supported.
+
+## Netflix and other protected video
+
+These sites need Widevine, which only some browsers may include, so Couch cannot come with it.
+
+- **Windows**: works as it is, through WebView2.
+- **Linux**: install Google Chrome (package or Flatpak) or Microsoft Edge. Couch then runs that as its browser, in its own
+  profile and with the same controls. Without either, Couch uses WebKitGTK and protected video does not play.
+
+Settings shows which one is in use. Services decide themselves what quality computers get, and it is often lower than on a TV.
+
 ## Accounts
 
 Sign in under **Settings**.
@@ -59,9 +89,10 @@ Couch hands games to the program that runs them:
 
 ## Limits
 
-- Netflix and other protected video will not play in the browser on Linux, because WebKitGTK has no Widevine.
+- The browser does not download files or open file choosers.
+- Not yet tried on real machines: Waydroid, BlueStacks, Microsoft Edge on Linux, and the Flatpak version of Chrome.
 - The Xbox (Guide) button belongs to the system and is not used.
-- If the Linux browser stays blank (seen with some NVIDIA drivers), start Couch with `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+- If the Linux browser without Chrome stays blank (seen with some NVIDIA drivers), start Couch with `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
 
 ## Building
 
@@ -74,5 +105,7 @@ Couch hands games to the program that runs them:
 
 `couch --demo` opens it with made-up games. `cargo test` runs the tests; `cargo test -- --ignored` also checks the live
 store services without an account.
+
+On Linux, `COUCH_CHROME` can point to a Chrome in an unusual place.
 
 Data lives in `%LOCALAPPDATA%\couch` or `~/.local/share/couch`; set `COUCH_DATA` to move it.
