@@ -138,7 +138,7 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
     };
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let mut wb = WindowBuilder::new().with_title("Couch Browser").with_decorations(false);
+    let mut wb = WindowBuilder::new().with_title("Couch Browser").with_decorations(false).with_background_color((11, 14, 20, 255));
     wb = if std::env::var_os("COUCH_WINDOWED").is_some() {
         wb.with_inner_size(tao::dpi::LogicalSize::new(1280., 720.))
     } else {
@@ -189,7 +189,9 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
             let _ = p.send_event(Ev::Load { done: matches!(e, PageLoadEvent::Finished), url });
         });
     let bar_msg = send(Ev::Bar);
-    let bar = WebViewBuilder::new()
+    // Given its own folder: by default WebView2 would write next to the program.
+    let mut bar_context = WebContext::new(Some(data::dir().join("web-bar")));
+    let bar = WebViewBuilder::new_with_web_context(&mut bar_context)
         .with_html(include_str!("bar.html"))
         .with_focused(false)
         .with_background_color((11, 14, 20, 255))
@@ -217,6 +219,7 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
         view, bar, sys, proxy, st: State::new(), sign_in, title: String::new(), url, loading: true, note: None,
         pad_hints: false, zoom: 1., cursor: (0., 0.), scroll: (0., 0.), last_pad: Instant::now(), retried: false,
     };
+    log::debug!("web views ready");
     app.layout();
     let (w, h) = app.sys.page_size();
     app.zoom = (h / 1080. * 1.25).clamp(0.5, 4.);
@@ -226,8 +229,8 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        // Both must live as long as the views.
-        let _ = (&window, &context);
+        // These must live as long as the views.
+        let _ = (&window, &context, &bar_context);
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested | WindowEvent::Destroyed, .. } => *flow = ControlFlow::Exit,
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.layout(),
@@ -244,6 +247,11 @@ fn start(url: Option<String>, sign_in: Option<Store>) -> Result<()> {
 impl App {
     /// Returns true when the browser should close.
     fn event(&mut self, e: Ev) -> bool {
+        // Typed text may be a password, so it stays out of the log.
+        match &e {
+            Ev::Pad(_) | Ev::Bar(_) | Ev::GogCode(_) | Ev::EpicPage(_) | Ev::Key(KeyIn::Text(_)) => {}
+            e => log::debug!("{e:?}"),
+        }
         match e {
             Ev::Pad(f) => {
                 if !self.sys.in_front() {

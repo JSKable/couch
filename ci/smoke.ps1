@@ -30,7 +30,7 @@ function Open($name, $arguments) {
   $p = Start-Process $exe $arguments -PassThru -RedirectStandardOutput "shots\$name.out" -RedirectStandardError "shots\$name.err"
   foreach ($n in 1..100) { $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break }; Start-Sleep -Milliseconds 200 }
   if ($p.HasExited) { Get-Content "shots\$name.out", "shots\$name.err"; throw "$name exited with code $($p.ExitCode)" }
-  Start-Sleep 5
+  Start-Sleep 3
   [U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
   Write-Host "$name in front: $([U]::GetForegroundWindow() -eq $p.MainWindowHandle)"
   $p
@@ -46,7 +46,12 @@ Stop-Process $p
 
 $web = Start-Process python @('ci/serve.py', 'ci/site') -PassThru -RedirectStandardOutput shots\page.log -RedirectStandardError shots\page.err
 Start-Sleep 1
+$env:RUST_LOG = 'warn,gilrs=error,couch=debug'
 $p = Open browser @('--browser', 'http://127.0.0.1:8899/')
+# The first start of WebView2 can be slow, so wait for the page itself.
+foreach ($n in 1..60) { if ((Get-Content shots\browser.err -Raw) -match 'done: true, url: "http') { break }; Start-Sleep 1 }
+Write-Host "page loaded after about $n more seconds"
+Start-Sleep 1
 Shot 4-browser
 Key $up, $up, $up, $up, $up, $down, $ok; Start-Sleep 1; Shot 5-keyboard
 Key $ok, $right, $ok; Shot 6-typed

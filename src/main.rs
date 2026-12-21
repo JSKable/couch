@@ -19,7 +19,7 @@ couch --browser [ADDRESS]  Open only the browser
 couch --version            Show the version";
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,gilrs=error")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     match args.first().map(String::as_str) {
