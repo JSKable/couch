@@ -22,6 +22,9 @@ pub struct Sys {
     hook: HHOOK,
 }
 
+/// Marks the key presses that Couch sends.
+const OURS: usize = 0x436f_7563;
+
 struct Hook {
     hwnd: HWND,
     proxy: EventLoopProxy<Ev>,
@@ -57,9 +60,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: for HC_ACTION, `l` points to a KBDLLHOOKSTRUCT for the length of the call.
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        // Keys Couch itself sends to the page must pass.
-        let injected = k.flags.contains(LLKHF_INJECTED);
-        let swallow = !injected
+        // Keys Couch itself sends to the page must pass. Other software keys count as
+        // normal input, because phone remote apps send those.
+        let ours = k.dwExtraInfo == OURS;
+        let swallow = !ours
             && HOOK.with(|h| h.try_borrow_mut().ok().and_then(|mut h| h.as_mut().map(|h| h.key(k, down)))).unwrap_or(false);
         if swallow {
             return LRESULT(1);
@@ -144,7 +148,7 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
 }
 
 fn key(vk: VIRTUAL_KEY, unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: unit, dwFlags: flags, ..Default::default() } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: unit, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
 }
 
 impl Sys {

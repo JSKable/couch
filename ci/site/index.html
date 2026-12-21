@@ -1,0 +1,7 @@
+<!doctype html><title>Test page</title><body style="font:20px sans-serif;background:#eef">
+<script>const log=(...a)=>fetch('/log?'+encodeURIComponent(a.join(' ')));
+addEventListener('click',e=>log('click',e.target.id,'trusted='+e.isTrusted));addEventListener('scroll',()=>log('scroll',Math.round(scrollY)));</script>
+<p><a id=a1 href="#one">First link</a> &nbsp; <a id=a2 href="/two.html">Second link</a></p>
+<p><input id=box oninput="log('input',this.value)" onkeydown="if(event.key=='Enter')log('enter')"></p>
+<iframe src="/frame.html" width=600 height=120></iframe><p><button id=pop onclick="window.open('/two.html')">Popup</button></p>
+<div style="height:3000px">tall</div>

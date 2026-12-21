@@ -23,6 +23,12 @@ jobs:
           copy README.md dist\
       - uses: actions/upload-artifact@v4
         with: { name: couch-windows-x64, path: dist }
+      - name: Open the launcher and browser and press keys
+        timeout-minutes: 5
+        run: ./ci/smoke.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-screenshots, path: shots, if-no-files-found: ignore }
 
   linux:
     runs-on: ubuntu-24.04
