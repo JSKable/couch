@@ -5,6 +5,16 @@ GOG libraries in one place, adds your own web and Android apps, includes a web b
 
 Runs on Windows 10/11 and Linux (X11 and Wayland).
 
+![Home screen with the games played last](docs/home.png)
+
+| Library | Apps |
+| --- | --- |
+| ![Library with games from Steam, Epic Games and GOG](docs/library.png) | ![Apps tab with web apps and a tile to add Android apps](docs/apps.png) |
+| **Game menu** | **Browser** |
+| ![Menu of a game: play, favourite, hide, store page](docs/game.png) | ![Web page with Couch's menu bar](docs/browser.png) |
+
+The games shown are made up (`couch --demo`). The web page is [Blender Studio](https://studio.blender.org/films/).
+
 ## Controls
 
 | Action | Xbox controller | TV remote or keyboard |
