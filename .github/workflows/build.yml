@@ -1,0 +1,39 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      # gpui compiles its shaders with fxc.exe, from the Windows SDK on this runner.
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: |
+          mkdir dist
+          copy target\release\couch.exe dist\
+          copy README.md dist\
+      - uses: actions/upload-artifact@v4
+        with: { name: couch-windows-x64, path: dist }
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: packaging/linux.sh target/release/couch
+      - uses: actions/upload-artifact@v4
+        with: { name: couch-linux-x64, path: dist }

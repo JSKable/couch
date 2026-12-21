@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Couch
+Comment=Game launcher for the TV
+Exec=couch
+Icon=couch
+Categories=Game;
