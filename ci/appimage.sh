@@ -30,6 +30,9 @@ find squashfs-root -type f | while read -r f; do file -b "$f" | grep -q '^ELF' &
 
 export APPIMAGE_EXTRACT_AND_RUN=1 DISPLAY=:9 COUCH_DATA=/tmp/couch RUST_LOG=couch=debug,gpui=info,blade_graphics=info NO_AT_BRIDGE=1 XDG_RUNTIME_DIR=/tmp/run
 mkdir -p -m 700 /tmp/run
+# Debian 12's software Vulkan (Mesa 22.3 llvmpipe) passes gpui's checks but never shows a picture;
+# through OpenGL the same build draws. Machines with a graphics card use its own driver instead.
+if [ "$name" = debian-12 ]; then export VK_ICD_FILENAMES=/nonexistent.json; note "(software Vulkan hidden: Mesa 22.3 llvmpipe does not draw)"; fi
 Xvfb :9 -screen 0 1920x1080x24 >/dev/null 2>&1 &
 sleep 2
 # Stops Couch, found by where its program runs from rather than by name.
@@ -45,14 +48,6 @@ else
     shot 1-home; bad "the launcher did not open"
     { echo "windows:"; xdotool search --name . getwindowname %@ 2>&1; echo "processes:"; ps -eo pid,stat,args | grep -v ' \[' | tail -20
       echo "vulkan:"; vulkaninfo --summary 2>&1 | tail -25; } > "$out/diagnosis.txt"
-    # Again with Mesa's Vulkan driver hidden, so the renderer uses OpenGL: says whether only Vulkan fails.
-    kill $P 2>/dev/null; stop
-    VK_ICD_FILENAMES=/nonexistent.json "$img" --demo > "$out/launcher-gl.log" 2>&1 & P=$!
-    if wait_for "xdotool search --onlyvisible --name '^Couch\$' >/dev/null" 60 && wait_for drawn 30; then
-        sleep 2; shot 1b-home-opengl; note "(with Vulkan hidden, the launcher draws through OpenGL)"
-    else
-        shot 1b-home-opengl; note "(with Vulkan hidden, it does not draw either)"
-    fi
 fi
 kill $P 2>/dev/null; stop
 
