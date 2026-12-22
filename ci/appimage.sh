@@ -13,12 +13,12 @@ if command -v apt-get >/dev/null; then
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
         xvfb xauth xdotool imagemagick libvulkan1 mesa-vulkan-drivers fonts-dejavu-core libfontconfig1 libegl1 libgl1 file procps \
         libharfbuzz0b libfribidi0 libfreetype6 libx11-6 libx11-xcb1 libxcb1 libwayland-client0 libexpat1 libgbm1 libdrm2 \
-        libgmp10 libgpg-error0 libcom-err2 zlib1g libgles2 vulkan-tools >/dev/null
+        libgmp10 libgpg-error0 libcom-err2 zlib1g libgles2 vulkan-tools ca-certificates >/dev/null
 else
     dnf install -y -q xorg-x11-server-Xvfb xdotool ImageMagick vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts fontconfig \
         mesa-libEGL mesa-libGL file which procps-ng \
         harfbuzz fribidi freetype libX11 libX11-xcb libxcb libwayland-client expat mesa-libgbm libdrm gmp libgpg-error \
-        libcom_err zlib-ng-compat libglvnd-gles vulkan-tools >/dev/null
+        libcom_err zlib-ng-compat libglvnd-gles vulkan-tools ca-certificates gnutls >/dev/null
 fi
 img=$(ls /w/dist/couch-*-x86_64.AppImage); note "image: $img"
 ldconfig -p | grep -qE 'libwebkit2gtk|libgtk-3' && bad "this system has GTK or WebKitGTK, so the test proves nothing"
@@ -79,7 +79,7 @@ cat > /tmp/fake-chrome <<'EOF'
 exit 1
 EOF
 chmod +x /tmp/fake-chrome
-cd /root && COUCH_CHROME=/tmp/fake-chrome "$img" --browser file:///w/ci/site/index.html > "$out/browser.log" 2>&1 & P=$!
+cd /root && COUCH_CHROME=/tmp/fake-chrome "$img" --browser https://example.com/ > "$out/browser.log" 2>&1 & P=$!
 if wait_for "pgrep -f WebKitWebProcess >/dev/null" 60 && wait_for drawn 30; then
     sleep 3; shot 3-browser
     exe=$(readlink "/proc/$(pgrep -f WebKitWebProcess | head -1)/exe")
@@ -87,6 +87,15 @@ if wait_for "pgrep -f WebKitWebProcess >/dev/null" 60 && wait_for drawn 30; then
         */squashfs-root/*|/tmp/.mount_*|*/appimage_extracted_*) note "WebKit runs from the AppImage: $exe" ;;
         *) bad "WebKit runs from outside the AppImage: $exe" ;;
     esac
+    # https needs GLib's TLS module from the AppImage and GnuTLS from the system.
+    net=$(pgrep -f WebKitNetworkProcess | head -1)
+    maps=$(grep -oE '/[^ ]*(libgiognutls|libgnutls)[^ ]*' "/proc/$net/maps" 2>/dev/null | sort -u)
+    echo "$maps" > "$out/tls.txt"
+    if echo "$maps" | grep -q 'appimage_extracted_.*/gio/modules/libgiognutls.so' && echo "$maps" | grep -qE '^/usr/lib[^ ]*/libgnutls\.so'; then
+        note "https: TLS module from the AppImage, GnuTLS from the system"
+    else
+        bad "https support is not loaded as expected: $(echo $maps)"
+    fi
 else
     shot 3-browser; bad "the fallback browser did not show the page"
 fi

@@ -23,6 +23,9 @@ get linuxdeploy-plugin-gtk.sh https://raw.githubusercontent.com/linuxdeploy/linu
 get linuxdeploy-plugin-gstreamer.sh https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gstreamer/432af639725bc8b99df12351e86bb2e8a6b3585f/linuxdeploy-plugin-gstreamer.sh \
     d1cf90701047aa9583c274bb66dd82db352255374fbfb8f3c4c89a05fe23bce0
 export PATH=$tools:$PATH APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1
+# GnuTLS comes from the system, which knows where its certificates are; a bundled copy would look
+# where Ubuntu keeps them. Its helper libraries must match it, so they come from the system too.
+export LINUXDEPLOY_EXCLUDED_LIBRARIES="libgnutls.so*;libnettle.so*;libhogweed.so*;libp11-kit.so*;libtasn1.so*"
 export DEPLOY_GTK_VERSION=3 LINUXDEPLOY_OUTPUT_VERSION=$v OUTPUT=couch-$v-$arch.AppImage
 
 install -Dm755 "$bin" "$app/usr/bin/couch"
@@ -37,6 +40,12 @@ rm -f "$app$web/MiniBrowser"
 extra=()
 # Older WebKitGTK loads this at run time, so linuxdeploy cannot see that it is needed.
 for l in /usr/lib/$multi/libWPEBackend-fdo-1.0.so.1; do [ -e "$l" ] && extra+=(--library "$l"); done
+# GLib's TLS support (glib-networking) is a module loaded at run time; without it WebKit cannot open
+# https pages. GIO_MODULE_DIR (zz-couch.sh below) points GLib at it.
+tls=/usr/lib/$multi/gio/modules/libgiognutls.so
+[ -f "$tls" ] || { echo "Install glib-networking first" >&2; exit 1; }
+install -Dm644 "$tls" "$app/usr/lib/gio/modules/libgiognutls.so"
+extra+=(--deploy-deps-only "$app/usr/lib/gio/modules")
 
 linuxdeploy --appdir "$app" -e "$app/usr/bin/couch" -d "$app/usr/share/applications/couch.desktop" \
     -i "$app/usr/share/icons/hicolor/scalable/apps/couch.svg" \
@@ -50,6 +59,7 @@ find "$app/usr/lib" -mindepth 2 -type f -name '*.so*' | while read -r f; do
 done
 # JACK audio is rarely on the system, and GStreamer has other ways to play sound.
 rm -f "$app/usr/lib/gstreamer-1.0/libgstjack.so"
+for l in libgnutls.so libnettle.so libhogweed.so libp11-kit.so libtasn1.so; do rm -f "$app/usr/lib/$l".*; done
 
 # Point WebKit at its helpers inside the AppImage: "/usr" becomes "././", the same length, and
 # Couch starts in the AppImage's usr folder (the zz-couch.sh hook below).
@@ -71,6 +81,8 @@ cat > "$app/apprun-hooks/zz-couch.sh" <<'EOF'
 # The bundled WebKit finds its helper programs from here (see packaging/appimage.sh). Couch starts
 # other programs in the folder it was started from.
 cd "${APPDIR:-$this_dir}/usr"
+# GLib's TLS module, for https pages (also packaging/appimage.sh).
+export GIO_MODULE_DIR="${APPDIR:-$this_dir}/usr/lib/gio/modules"
 EOF
 
 rm -f "dist/$OUTPUT"
