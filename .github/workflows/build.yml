@@ -43,3 +43,44 @@ jobs:
       - run: packaging/linux.sh target/release/couch
       - uses: actions/upload-artifact@v4
         with: { name: couch-linux-x64, path: dist }
+
+  # Built on the oldest supported Ubuntu, so the AppImage runs on systems from then on.
+  appimage:
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    steps:
+      - run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            pkg-config file libwebkit2gtk-4.1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good librsvg2-common
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: packaging/appimage.sh target/release/couch
+      - uses: actions/upload-artifact@v4
+        with: { name: couch-appimage, path: dist/*.AppImage }
+
+  appimage-test:
+    needs: appimage
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: debian-12, image: 'debian:12' }
+          - { name: fedora-42, image: 'fedora:42' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: couch-appimage, path: dist }
+      - run: chmod +x dist/*.AppImage
+      - name: Run the AppImage on a bare ${{ matrix.name }}
+        timeout-minutes: 10
+        run: docker run --rm -v "$PWD:/w" ${{ matrix.image }} bash /w/ci/appimage.sh ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: appimage-${{ matrix.name }}, path: shots, if-no-files-found: ignore }

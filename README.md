@@ -94,8 +94,18 @@ Couch hands games to the program that runs them:
 | | Windows | Linux |
 | --- | --- | --- |
 | Steam | Steam | Steam (package or Flatpak) |
-| Epic Games | Epic Games Launcher | [Heroic](https://heroicgameslauncher.com), or Legendary |
+| Epic Games | Epic Games Launcher | Epic Games Launcher (Linux preview), [Heroic](https://heroicgameslauncher.com), or Legendary |
 | GOG | Started directly; GOG Galaxy to install | GOG's Linux installers, or Heroic |
+
+On Linux, Couch uses Epic's own launcher for the games it installed, and for new installs when it is there; otherwise
+Heroic. Epic's Linux launcher is still a preview, and Couch has not yet been tried with it and a real account.
+
+## Installing on Linux
+
+- **AppImage** (`couch-<version>-x86_64.AppImage`): works on most distributions from Ubuntu 22.04, Debian 12 and Fedora
+  on. Make it executable and run it. It brings its own WebKitGTK, so it needs nothing else installed.
+- **Debian/Ubuntu**: the `.deb`, which uses the system's WebKitGTK.
+- **Other**: the `.tar.gz`, which needs WebKitGTK 4.1 from the distribution.
 
 ## Limits
 
@@ -111,7 +121,8 @@ Couch hands games to the program that runs them:
 - **Windows**: Rust (MSVC) and the Windows SDK, whose `fxc.exe` compiles gpui's shaders. Running needs WebView2, which is
   part of Windows 11 and current Windows 10.
 - **Debian/Ubuntu**: `libwebkit2gtk-4.1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-  libfontconfig-dev`, then `packaging/linux.sh target/release/couch` makes a `.deb` and a `.tar.gz`.
+  libfontconfig-dev`, then `packaging/linux.sh target/release/couch` makes a `.deb` and a `.tar.gz`. `packaging/appimage.sh
+  target/release/couch` makes the AppImage; build it on the oldest system it should run on (CI uses Ubuntu 22.04).
 
 `couch --demo` opens it with made-up games. `cargo test` runs the tests; `cargo test -- --ignored` also checks the live
 store services without an account.

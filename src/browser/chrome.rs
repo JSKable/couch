@@ -9,7 +9,7 @@ use super::{FromBrowser, Opts, STEP, allowed, bar_state, dir, report, state::{se
 use crate::{
     data::{self, Bookmark, Controls},
     input::{Nav, Pad, PadFrame, curve, key_to_nav},
-    launch::{flatpak, on_path},
+    launch::{self, flatpak, on_path},
     osk::Out,
 };
 use anyhow::{Context, Result, bail};
@@ -117,7 +117,8 @@ impl Chrome {
         let (from_chrome, to_us) = pipe()?;
         let (from_us, to_chrome) = pipe()?;
         let mut c = Command::new(&cmd[0]);
-        c.args(&cmd[1..])
+        launch::outside(&mut c)
+            .args(&cmd[1..])
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={url}"))
             .arg(format!("--force-device-scale-factor={scale:.3}"))

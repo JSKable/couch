@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 pub fn spawn(program: &str, args: &[String], dir: Option<&str>) -> Result<()> {
     let mut c = Command::new(program);
-    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    outside(&mut c).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(d) = dir.filter(|d| !d.is_empty()) {
         c.current_dir(d);
     }
@@ -14,6 +14,71 @@ pub fn spawn(program: &str, args: &[String], dir: Option<&str>) -> Result<()> {
     // Collect the exit status, so finished games do not linger as zombies.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Where an AppImage holding Couch is mounted while it runs, if it is one.
+fn appdir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPIMAGE")?;
+    std::env::var_os("APPDIR").map(std::path::PathBuf::from).filter(|d| d.is_absolute() && d.as_os_str().len() > 1)
+}
+
+/// The file to run to start Couch again: inside an AppImage, the AppImage itself.
+fn own_path() -> Result<std::path::PathBuf> {
+    match std::env::var_os("APPIMAGE").filter(|_| appdir().is_some()) {
+        Some(a) => Ok(a.into()),
+        None => Ok(std::env::current_exe()?),
+    }
+}
+
+/// Prepares a program that is not part of Couch. From an AppImage it must not see the libraries and
+/// settings Couch brought along, or a game could load them in place of its own, and it starts in the
+/// folder Couch was started from rather than inside the AppImage.
+pub fn outside(c: &mut Command) -> &mut Command {
+    #[cfg(not(windows))]
+    if let Some(dir) = appdir() {
+        outside_appimage(c, &dir);
+    }
+    c
+}
+
+#[cfg(not(windows))]
+fn outside_appimage(c: &mut Command, dir: &std::path::Path) {
+    for (k, v) in without_appimage(std::env::vars_os(), dir) {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    let start = std::env::var_os("OWD").map(std::path::PathBuf::from).filter(|d| d.is_dir());
+    if let Some(d) = start.or_else(dirs::home_dir) {
+        c.current_dir(d);
+    }
+}
+
+/// The environment variables to change, and their new values or None to remove them.
+#[cfg(not(windows))]
+fn without_appimage(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>, dir: &std::path::Path) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let d = dir.as_os_str().as_bytes();
+    let inside = |part: &[u8]| part.starts_with(d) && matches!(part.get(d.len()), None | Some(b'/'));
+    let vars: Vec<_> = vars.collect();
+    // The AppImage swaps in its own GTK theme and keeps the user's here (packaging/appimage.sh).
+    let user_theme = vars.iter().find(|(k, _)| k == "COUCH_USER_GTK_THEME").map(|(_, v)| v.clone());
+    let mut out = vec![];
+    for (k, v) in vars {
+        let b = v.as_bytes();
+        if k == "GTK_THEME" && let Some(t) = &user_theme {
+            out.push((k, (!t.is_empty()).then(|| t.clone())));
+        } else if matches!(k.to_str(), Some("APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "COUCH_USER_GTK_THEME" | "GST_REGISTRY_REUSE_PLUGIN_SCANNER"))
+            || (k == "GTK_THEME" && b.is_empty())
+        {
+            out.push((k, None));
+        } else if b.split(|&c| c == b':').any(inside) {
+            let kept: Vec<&[u8]> = b.split(|&c| c == b':').filter(|p| !p.is_empty() && !inside(p)).collect();
+            out.push((k, (!kept.is_empty()).then(|| std::ffi::OsString::from_vec(kept.join(&b':')))));
+        }
+    }
+    out
 }
 
 /// Keys go into URLs that other programs parse, so only plain ones are allowed.
@@ -36,7 +101,6 @@ pub fn install(g: &Game) -> Result<()> {
 }
 
 /// The address that asks the store's own client to run or install a game.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn client_url(g: &Game, install: bool) -> Result<String> {
     let key = safe(&g.key)?;
     Ok(match g.store {
@@ -104,6 +168,14 @@ fn start(g: &Game, install: bool) -> Result<()> {
         return run("steam", "com.valvesoftware.Steam", client_url(g, install)?)
             .unwrap_or_else(|| bail!("Steam is not installed on this computer"));
     }
+    if g.store == Store::Epic {
+        // Epic's own launcher runs the games it installed, and installs new ones when it is here.
+        let mine = || crate::store::epic::launcher_installs().iter().any(|i| i.key == g.key);
+        if let Some(cmd) = epic_launcher().filter(|_| install || !g.installed || mine()) {
+            let (prog, rest) = cmd.split_first().expect("never empty");
+            return spawn(prog, &[rest, &[client_url(g, install)?]].concat(), None);
+        }
+    }
     let runner = if g.store == Store::Epic { "legendary" } else { "gog" };
     // Heroic offers to install a game that is not there yet.
     if let Some(r) = run("heroic", "com.heroicgameslauncher.hgl", format!("heroic://launch/{runner}/{key}")) {
@@ -112,7 +184,32 @@ fn start(g: &Game, install: bool) -> Result<()> {
     if g.store == Store::Epic && !install && on_path("legendary") {
         return spawn("legendary", &["launch".into(), key.into()], None);
     }
+    if g.store == Store::Epic {
+        bail!("Epic games on Linux need the Epic Games Launcher or the Heroic Games Launcher, and neither is installed");
+    }
     bail!("{} games on Linux need the Heroic Games Launcher, which is not installed", g.store.name())
+}
+
+/// How to reach Epic's own Linux launcher: its program, its Flatpak, or whatever opens its links.
+#[cfg(not(windows))]
+fn epic_launcher() -> Option<Vec<String>> {
+    let v = |a: &[&str]| Some(a.iter().map(|s| s.to_string()).collect());
+    if on_path("EpicGamesLauncher") {
+        return v(&["EpicGamesLauncher"]);
+    }
+    if flatpak("com.epicgames.eglv2") {
+        return v(&["flatpak", "run", "com.epicgames.eglv2"]);
+    }
+    // The AppImage version registers itself for these links when it is set up.
+    let handler = outside(&mut Command::new("xdg-mime"))
+        .args(["query", "default", "x-scheme-handler/com.epicgames.launcher"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match handler {
+        Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty() => v(&["xdg-open"]),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +252,7 @@ pub fn autostart() -> bool {
 }
 
 pub fn set_autostart(on: bool) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = own_path()?;
     #[cfg(windows)]
     {
         let k = windows_registry::CURRENT_USER.create(RUN)?;
@@ -170,8 +267,7 @@ pub fn set_autostart(on: bool) -> Result<()> {
         let f = autostart_file();
         if on {
             std::fs::create_dir_all(f.parent().unwrap())?;
-            let exe = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-            std::fs::write(f, format!("[Desktop Entry]\nType=Application\nName=Couch\nExec=\"{exe}\"\n"))?;
+            std::fs::write(f, format!("[Desktop Entry]\nType=Application\nName=Couch\nExec={}\n", desktop_exec(&exe.to_string_lossy())))?;
         } else {
             std::fs::remove_file(f)?;
         }
@@ -179,9 +275,57 @@ pub fn set_autostart(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// A path quoted for the Exec line of a .desktop file.
+#[cfg(not(windows))]
+fn desktop_exec(path: &str) -> String {
+    let mut q = String::from('"');
+    for c in path.chars() {
+        match c {
+            // Desktop files unescape twice, so one backslash is written as four.
+            '\\' => q.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => q.extend(['\\', '\\', c]),
+            '%' => q.push_str("%%"),
+            _ => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn appimage_settings_stay_inside() {
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let vars = [
+            ("XDG_DATA_DIRS", "/tmp/.mount_x/usr/share:/usr/share:/opt/share"),
+            ("GTK_PATH", "/tmp/.mount_x/usr/lib/gtk-3.0"),
+            ("APPIMAGE", "/home/a/Couch.AppImage"),
+            ("GTK_THEME", "Adwaita:light"),
+            ("COUCH_USER_GTK_THEME", ""),
+            ("HOME", "/home/a"),
+            ("PATH", "/tmp/.mount_xyz/bin:/usr/bin"),
+        ];
+        let got = without_appimage(vars.iter().map(|(k, v)| (os(k), os(v))), std::path::Path::new("/tmp/.mount_x"));
+        assert_eq!(got, vec![
+            (os("XDG_DATA_DIRS"), Some(os("/usr/share:/opt/share"))),
+            (os("GTK_PATH"), None),
+            (os("APPIMAGE"), None),
+            (os("GTK_THEME"), None),
+            (os("COUCH_USER_GTK_THEME"), None),
+        ]);
+        let back = without_appimage([(os("COUCH_USER_GTK_THEME"), os("Breeze")), (os("GTK_THEME"), os("Adwaita"))].into_iter(), std::path::Path::new("/x"));
+        assert_eq!(back[1], (os("GTK_THEME"), Some(os("Breeze"))));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn desktop_quoting() {
+        assert_eq!(desktop_exec("/home/a b/Couch $1 \"x\" 100% \\.AppImage"), "\"/home/a b/Couch \\\\$1 \\\\\"x\\\\\" 100%% \\\\\\\\.AppImage\"");
+    }
 
     #[test]
     fn client_urls() {

@@ -126,22 +126,53 @@ fn legendary_files() -> Vec<PathBuf> {
     ]
 }
 
-pub fn installed() -> Vec<Game> {
+/// Where Epic's own Linux launcher (a preview since October 2026) keeps its data, as a package or
+/// as a Flatpak. It records installed games in the same `.item` files as on Windows.
+#[cfg(not(windows))]
+fn launcher_dirs() -> Vec<PathBuf> {
+    let d = dirs::data_dir().unwrap_or_default();
+    let h = dirs::home_dir().unwrap_or_default();
+    vec![d.join("com.epicgames.eglv2"), h.join(".var/app/com.epicgames.eglv2/data/com.epicgames.eglv2")]
+}
+
+/// `.item` files under a folder, a few levels down. Proton, Wine prefixes and web caches are
+/// skipped: they are large and hold no records.
+#[cfg_attr(windows, allow(dead_code))]
+fn item_files(dir: &std::path::Path, depth: u8, out: &mut Vec<PathBuf>) {
+    const SKIP: [&str; 9] = ["compat", "pfx", "prefixes", "drive_c", "runtime", "EBWebView", "WebKitCache", "cache", "logs"];
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if t.is_dir() && depth > 0 && !SKIP.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            item_files(&e.path(), depth - 1, out);
+        } else if t.is_file() && name.ends_with(".item") && name.matches('.').count() == 1 {
+            // Also skips the launcher's half-finished ".pending.item" and ".returned.item" files.
+            out.push(e.path());
+        }
+    }
+}
+
+/// Games that Epic's own launcher installed on this computer.
+pub fn launcher_installs() -> Vec<Game> {
+    let mut files = vec![];
     #[cfg(windows)]
     {
         let root = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or(r"C:\ProgramData".into());
-        let files = fs::read_dir(root.join(r"Epic\EpicGamesLauncher\Data\Manifests"));
-        files
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "item"))
-            .filter_map(|e| manifest(&fs::read_to_string(e.path()).ok()?))
-            .collect()
+        item_files(&root.join(r"Epic\EpicGamesLauncher\Data\Manifests"), 0, &mut files);
     }
     #[cfg(not(windows))]
+    for d in launcher_dirs() {
+        item_files(&d, 4, &mut files);
+    }
+    files.iter().filter_map(|p| manifest(&fs::read_to_string(p).ok()?)).collect()
+}
+
+pub fn installed() -> Vec<Game> {
+    #[cfg(windows)]
+    return launcher_installs();
+    #[cfg(not(windows))]
     {
-        let mut out: Vec<Game> = vec![];
+        let mut out = launcher_installs();
         for g in legendary_files().iter().filter_map(|p| fs::read_to_string(p).ok()).flat_map(|t| legendary(&t)) {
             if !out.iter().any(|o| o.key == g.key) {
                 out.push(g);
@@ -151,7 +182,6 @@ pub fn installed() -> Vec<Game> {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn manifest(text: &str) -> Option<Game> {
     let v: Value = serde_json::from_str(text).ok()?;
     let is_game = v["AppCategories"].as_array()?.iter().any(|c| c == "games");
@@ -203,6 +233,23 @@ mod tests {
         assert!(manifest(&m.replace("false", "true")).is_none());
         let l = legendary(r#"{"A":{"title":"Game A","is_dlc":false},"B":{"title":"DLC","is_dlc":true}}"#);
         assert_eq!(l.len(), 1);
+    }
+
+    #[test]
+    fn finds_launcher_records() {
+        let root = std::env::temp_dir().join(format!("couch-items-{}", std::process::id()));
+        let m = r#"{"AppName":"A","DisplayName":"A","AppCategories":["games"]}"#;
+        for (f, text) in [("x/Manifests/1.item", m), ("x/Manifests/2.pending.item", m), ("compat/pfx/3.item", m), ("a/b/c/d/e/4.item", m), ("5.item", "not json")] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        let mut found = vec![];
+        item_files(&root, 4, &mut found);
+        let mut names: Vec<_> = found.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(names, ["5.item", "x/Manifests/1.item"]);
     }
 
     #[test]

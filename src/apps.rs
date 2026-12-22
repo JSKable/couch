@@ -209,7 +209,7 @@ pub fn android_missing() -> Option<&'static str> {
 #[cfg(not(windows))]
 fn output(args: &[&str], limit: Duration) -> Result<String> {
     use std::{io::Read, process::Stdio};
-    let mut c = Command::new("waydroid").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("could not run Waydroid")?;
+    let mut c = crate::launch::outside(&mut Command::new("waydroid")).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("could not run Waydroid")?;
     let read = |mut from: Box<dyn Read + Send>| std::thread::spawn(move || {
         let mut s = vec![];
         let _ = from.read_to_end(&mut s);
