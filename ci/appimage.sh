@@ -13,12 +13,12 @@ if command -v apt-get >/dev/null; then
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
         xvfb xauth xdotool imagemagick libvulkan1 mesa-vulkan-drivers fonts-dejavu-core libfontconfig1 libegl1 libgl1 file procps \
         libharfbuzz0b libfribidi0 libfreetype6 libx11-6 libx11-xcb1 libxcb1 libwayland-client0 libexpat1 libgbm1 libdrm2 \
-        libgmp10 libgpg-error0 libcom-err2 zlib1g >/dev/null
+        libgmp10 libgpg-error0 libcom-err2 zlib1g libgles2 vulkan-tools >/dev/null
 else
     dnf install -y -q xorg-x11-server-Xvfb xdotool ImageMagick vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts fontconfig \
         mesa-libEGL mesa-libGL file which procps-ng \
         harfbuzz fribidi freetype libX11 libX11-xcb libxcb libwayland-client expat mesa-libgbm libdrm gmp libgpg-error \
-        libcom_err zlib-ng-compat >/dev/null
+        libcom_err zlib-ng-compat libglvnd-gles vulkan-tools >/dev/null
 fi
 img=$(ls /w/dist/couch-*-x86_64.AppImage); note "image: $img"
 ldconfig -p | grep -qE 'libwebkit2gtk|libgtk-3' && bad "this system has GTK or WebKitGTK, so the test proves nothing"
@@ -28,7 +28,8 @@ cd /tmp && "$img" --appimage-extract >/dev/null
 find squashfs-root -type f | while read -r f; do file -b "$f" | grep -q '^ELF' && ldd "$f" 2>/dev/null | grep 'not found'; done | sort -u > "$out/missing.txt"
 [ -s "$out/missing.txt" ] && note "libraries not found: $(tr -s ' \t\n' ' ' < "$out/missing.txt")"
 
-export APPIMAGE_EXTRACT_AND_RUN=1 DISPLAY=:9 COUCH_DATA=/tmp/couch RUST_LOG=couch=debug NO_AT_BRIDGE=1
+export APPIMAGE_EXTRACT_AND_RUN=1 DISPLAY=:9 COUCH_DATA=/tmp/couch RUST_LOG=couch=debug,gpui=info,blade_graphics=info NO_AT_BRIDGE=1 XDG_RUNTIME_DIR=/tmp/run
+mkdir -p -m 700 /tmp/run
 Xvfb :9 -screen 0 1920x1080x24 >/dev/null 2>&1 &
 sleep 2
 # Stops Couch, found by where its program runs from rather than by name.
@@ -42,6 +43,8 @@ if wait_for "xdotool search --onlyvisible --name '^Couch\$' >/dev/null" 60 && wa
     sleep 2; shot 1-home; xdotool key Up Right; sleep 1; shot 2-library; note "launcher opens"
 else
     shot 1-home; bad "the launcher did not open"
+    { echo "windows:"; xdotool search --name . getwindowname %@ 2>&1; echo "processes:"; ps -eo pid,stat,args | grep -v ' \[' | tail -20
+      echo "vulkan:"; vulkaninfo --summary 2>&1 | tail -25; } > "$out/diagnosis.txt"
 fi
 kill $P 2>/dev/null; stop
 
