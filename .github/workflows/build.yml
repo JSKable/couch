@@ -83,4 +83,7 @@ jobs:
         run: docker run --rm -v "$PWD:/w" ${{ matrix.image }} bash /w/ci/appimage.sh ${{ matrix.name }}
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: appimage-${{ matrix.name }}, path: shots, if-no-files-found: ignore }
+        with:
+          name: appimage-${{ matrix.name }}
+          path: shots
+          if-no-files-found: ignore
