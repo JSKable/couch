@@ -45,6 +45,14 @@ else
     shot 1-home; bad "the launcher did not open"
     { echo "windows:"; xdotool search --name . getwindowname %@ 2>&1; echo "processes:"; ps -eo pid,stat,args | grep -v ' \[' | tail -20
       echo "vulkan:"; vulkaninfo --summary 2>&1 | tail -25; } > "$out/diagnosis.txt"
+    # Again with Mesa's Vulkan driver hidden, so the renderer uses OpenGL: says whether only Vulkan fails.
+    kill $P 2>/dev/null; stop
+    VK_ICD_FILENAMES=/nonexistent.json "$img" --demo > "$out/launcher-gl.log" 2>&1 & P=$!
+    if wait_for "xdotool search --onlyvisible --name '^Couch\$' >/dev/null" 60 && wait_for drawn 30; then
+        sleep 2; shot 1b-home-opengl; note "(with Vulkan hidden, the launcher draws through OpenGL)"
+    else
+        shot 1b-home-opengl; note "(with Vulkan hidden, it does not draw either)"
+    fi
 fi
 kill $P 2>/dev/null; stop
 
