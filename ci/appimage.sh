@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs the AppImage on a bare system without WebKit (inside a container, as root): checks what it
+# Runs the AppImage on a bare system without GTK or WebKit, with only the base libraries every
+# desktop has and AppImages leave out (linuxdeploy's exclude list) (inside a container, as root): checks what it
 # needs from the system, that the launcher and the fallback browser open, that WebKit runs from
 # inside the AppImage, and that programs Couch starts do not inherit the AppImage's settings.
 # Usage: ci/appimage.sh <name>, with the repository at /w. Screenshots go to /w/shots/<name>.
@@ -10,13 +11,17 @@ bad() { note "FAIL: $*"; fail=1; }
 
 if command -v apt-get >/dev/null; then
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        xvfb xauth xdotool imagemagick libvulkan1 mesa-vulkan-drivers fonts-dejavu-core libfontconfig1 libegl1 libgl1 file procps >/dev/null
+        xvfb xauth xdotool imagemagick libvulkan1 mesa-vulkan-drivers fonts-dejavu-core libfontconfig1 libegl1 libgl1 file procps \
+        libharfbuzz0b libfribidi0 libfreetype6 libx11-6 libx11-xcb1 libxcb1 libwayland-client0 libexpat1 libgbm1 libdrm2 \
+        libgmp10 libgpg-error0 libcom-err2 zlib1g >/dev/null
 else
     dnf install -y -q xorg-x11-server-Xvfb xdotool ImageMagick vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts fontconfig \
-        mesa-libEGL mesa-libGL file which procps-ng >/dev/null
+        mesa-libEGL mesa-libGL file which procps-ng \
+        harfbuzz fribidi freetype libX11 libX11-xcb libxcb libwayland-client expat mesa-libgbm libdrm gmp libgpg-error \
+        libcom_err zlib-ng-compat >/dev/null
 fi
 img=$(ls /w/dist/couch-*-x86_64.AppImage); note "image: $img"
-ldconfig -p | grep -q libwebkit2gtk && bad "this system has WebKitGTK, so the test proves nothing"
+ldconfig -p | grep -qE 'libwebkit2gtk|libgtk-3' && bad "this system has GTK or WebKitGTK, so the test proves nothing"
 
 # What the bundled programs still expect from the system.
 cd /tmp && "$img" --appimage-extract >/dev/null

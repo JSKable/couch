@@ -42,6 +42,15 @@ linuxdeploy --appdir "$app" -e "$app/usr/bin/couch" -d "$app/usr/share/applicati
     -i "$app/usr/share/icons/hicolor/scalable/apps/couch.svg" \
     --deploy-deps-only "$app$web" "${extra[@]}" --plugin gtk --plugin gstreamer
 
+# Modules in folders below usr/lib (GTK's image loaders and print backends, WebKit's injected
+# bundle) only look next to themselves; let them find the libraries bundled in usr/lib too.
+find "$app/usr/lib" -mindepth 2 -type f -name '*.so*' | while read -r f; do
+    [ "$(patchelf --print-rpath "$f" 2>/dev/null)" = '$ORIGIN' ] || continue
+    patchelf --set-rpath "\$ORIGIN/$(realpath --relative-to "$(dirname "$f")" "$app/usr/lib"):\$ORIGIN" "$f"
+done
+# JACK audio is rarely on the system, and GStreamer has other ways to play sound.
+rm -f "$app/usr/lib/gstreamer-1.0/libgstjack.so"
+
 # Point WebKit at its helpers inside the AppImage: "/usr" becomes "././", the same length, and
 # Couch starts in the AppImage's usr folder (the zz-couch.sh hook below).
 lib=$(find "$app/usr/lib" -maxdepth 1 -name 'libwebkit2gtk-4.1.so.0*' -type f | head -1)
