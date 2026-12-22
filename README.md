@@ -100,6 +100,12 @@ Couch hands games to the program that runs them:
 On Linux, Couch uses Epic's own launcher for the games it installed, and for new installs when it is there; otherwise
 Heroic. Epic's Linux launcher is still a preview, and Couch has not yet been tried with it and a real account.
 
+**Installing Steam games** happens inside Couch: when you are signed in to Steam and Steam is running on the same
+computer, Couch asks Steam to download the game in the background and shows the progress on its tile, with Pause and
+Resume in the game's menu. Steam's window stays out of the way. This uses the service behind the Steam mobile app's
+remote downloads, which Valve does not document. If Steam refuses, or two computers on the account share this one's
+name, Couch opens Steam's own install window instead.
+
 ## Installing on Linux
 
 - **AppImage** (`couch-<version>-x86_64.AppImage`): works on most distributions from Ubuntu 22.04, Debian 12 and Fedora

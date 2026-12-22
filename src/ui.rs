@@ -37,6 +37,12 @@ pub enum Msg {
     ApkAdded(Result<AppEntry, String>),
     AndroidOpened(Result<(), String>),
     AppRemoved(Result<(), String>),
+    /// Steam started downloading a game (with the Steam client's id), or could not.
+    Installing(String, Result<u64, String>),
+    /// Where a Steam download stands now.
+    Download(String, u64, Result<data::Download, String>, bool),
+    /// A renewed sign-in from work done outside a sync.
+    Renewed(Store, data::Token),
 }
 
 enum Art {
@@ -58,6 +64,8 @@ pub struct Ui {
     font: SharedString,
     tx: mpsc::UnboundedSender<Msg>,
     pad: Option<String>,
+    /// For each Steam download Couch started: the Steam client doing it, and how many checks failed in a row.
+    pcs: HashMap<String, (u64, u32)>,
     /// Whether the last press came from a controller, which decides the button hints.
     pad_hints: bool,
     browser_open: bool,
@@ -180,7 +188,7 @@ impl Ui {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut ui = Ui {
-            core: Core::new(games, prefs, signed_in), tokens, demo, focus, font: pick_font(cx), tx, pad: None, pad_hints: false,
+            core: Core::new(games, prefs, signed_in), tokens, demo, focus, font: pick_font(cx), tx, pad: None, pcs: HashMap::new(), pad_hints: false,
             browser_open: false, steam_cancel: None, syncing: 0, working: None, android_open: false, autostart: launch::autostart(), toast: None,
             busy_until: None, art: HashMap::new(), loading: 0, frame: 0, anim: HashMap::new(),
             last_frame: Instant::now(), hero: None, hero_shown: None, hero_old: None,
@@ -220,6 +228,41 @@ impl Ui {
         })
         .detach();
         cx.notify();
+    }
+
+    /// A Steam sign-in that is good for a while yet, renewing it if needed. Called off the UI thread.
+    fn steam_token(tx: &mpsc::UnboundedSender<Msg>, t: &data::Token) -> Result<data::Token, String> {
+        match store::fresh(Store::Steam, t) {
+            Ok(n) => {
+                if n.access != t.access {
+                    let _ = tx.unbounded_send(Msg::Renewed(Store::Steam, n.clone()));
+                }
+                Ok(n)
+            }
+            Err(store::Failure::SignedOut) => Err("Steam no longer accepts the sign-in. Sign in again in Settings.".into()),
+            Err(store::Failure::Other(e)) => Err(e.to_string()),
+        }
+    }
+
+    /// Checks on a Steam download after a while.
+    fn poll_download(&mut self, id: String, after: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |ui, _| {
+                let (Some(&(pc, _)), Some(t), Some(g)) = (ui.pcs.get(&id), ui.tokens.get(&Store::Steam).cloned(), ui.core.find(&id)) else { return };
+                let (tx, key) = (ui.tx.clone(), g.key.clone());
+                std::thread::spawn(move || {
+                    let r = Self::steam_token(&tx, &t).and_then(|t| steam::download(&t, pc, &key).map_err(|e| e.to_string()));
+                    tx.unbounded_send(Msg::Download(id, pc, r, true))
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn finish_download(&mut self, id: &str) {
+        self.pcs.remove(id);
+        self.core.downloads.remove(id);
     }
 
     fn set_token(&mut self, s: Store, t: Option<data::Token>) {
@@ -335,6 +378,75 @@ impl Ui {
                     Err(e) => self.toast(e, true, cx),
                 }
             }
+            Msg::Renewed(s, t) => {
+                if self.tokens.contains_key(&s) {
+                    self.set_token(s, Some(t));
+                }
+            }
+            Msg::Installing(id, r) => {
+                let Some(g) = self.core.find(&id).cloned() else { return };
+                match r {
+                    Ok(pc) => {
+                        self.pcs.insert(id.clone(), (pc, 0));
+                        self.core.downloads.entry(id.clone()).or_insert(data::Download { queued: true, ..Default::default() });
+                        self.toast(format!("Steam is downloading {}", g.title), false, cx);
+                        self.poll_download(id, Duration::from_secs(2), cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Steam would not download {} in the background: {e}", g.key);
+                        match launch::install(&g) {
+                            Ok(()) => self.toast(format!("Opening Steam to install {}…", g.title), false, cx),
+                            Err(e) => self.toast(e.to_string(), true, cx),
+                        }
+                    }
+                }
+            }
+            Msg::Download(id, pc, r, chain) => {
+                if self.pcs.get(&id).is_none_or(|p| p.0 != pc) {
+                    return;
+                }
+                let title = self.core.find(&id).map(|g| g.title.clone()).unwrap_or_default();
+                let next = match r {
+                    Ok(d) if d.installed => {
+                        self.finish_download(&id);
+                        if let Some(g) = self.core.games.iter_mut().find(|g| g.id() == id) {
+                            g.installed = true;
+                        }
+                        self.core.rebuild();
+                        data::save("library.json", &self.core.games);
+                        self.toast(format!("{title} is installed"), false, cx);
+                        None
+                    }
+                    Ok(d) if !d.queued => {
+                        // Taken out of Steam's download list, by Steam or by someone at Steam's window.
+                        self.finish_download(&id);
+                        self.toast(format!("Steam is no longer downloading {title}"), false, cx);
+                        None
+                    }
+                    Ok(d) => {
+                        self.core.downloads.insert(id.clone(), d);
+                        self.pcs.insert(id.clone(), (pc, 0));
+                        Some(if d.paused { 10 } else { 3 })
+                    }
+                    Err(e) => {
+                        let fails = self.pcs.get(&id).map_or(0, |p| p.1) + 1;
+                        self.pcs.insert(id.clone(), (pc, fails));
+                        if fails >= 5 {
+                            self.finish_download(&id);
+                            self.toast(format!("Lost track of the download of {title}: {e}. Steam keeps downloading it."), true, cx);
+                            None
+                        } else {
+                            if !chain {
+                                self.toast(e, true, cx);
+                            }
+                            Some(15)
+                        }
+                    }
+                };
+                if let Some(secs) = next.filter(|_| chain) {
+                    self.poll_download(id, Duration::from_secs(secs), cx);
+                }
+            }
             Msg::AppRemoved(r) => {
                 self.working = None;
                 if let Err(e) = r {
@@ -414,6 +526,28 @@ impl Ui {
                     Err(e) => self.toast(e.to_string(), true, cx),
                 }
             }
+            Effect::Install(id) if self.core.find(&id).is_some_and(|g| g.store == Store::Steam) && self.tokens.contains_key(&Store::Steam) => {
+                let Some(g) = self.core.find(&id).cloned() else { return };
+                self.toast(format!("Asking Steam to download {}…", g.title), false, cx);
+                let (tx, t) = (self.tx.clone(), self.tokens[&Store::Steam].clone());
+                std::thread::spawn(move || {
+                    let r = Self::steam_token(&tx, &t).and_then(|t| steam::install(&t, &g.key).map_err(|e| e.to_string()));
+                    tx.unbounded_send(Msg::Installing(id, r))
+                });
+            }
+            Effect::Pause(id, pause) => {
+                let (Some(g), Some(t)) = (self.core.find(&id).cloned(), self.tokens.get(&Store::Steam).cloned()) else { return };
+                let Some(pc) = self.pcs.get(&id).map(|p| p.0) else { return };
+                if let Some(d) = self.core.downloads.get_mut(&id) {
+                    d.paused = pause;
+                }
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let r = Self::steam_token(&tx, &t)
+                        .and_then(|t| steam::set_paused(&t, pc, &g.key, pause).and_then(|()| steam::download(&t, pc, &g.key)).map_err(|e| e.to_string()));
+                    tx.unbounded_send(Msg::Download(id, pc, r, false))
+                });
+            }
             Effect::Install(id) => {
                 let Some(g) = self.core.find(&id).cloned() else { return };
                 match launch::install(&g) {
@@ -488,6 +622,11 @@ impl Ui {
             }
             Effect::SignOut(s) => {
                 self.set_token(s, None);
+                if s == Store::Steam {
+                    // Steam keeps downloading; Couch just stops following.
+                    self.pcs.clear();
+                    self.core.downloads.clear();
+                }
                 self.toast(format!("Signed out of {}", s.name()), false, cx);
                 self.sync(&[s]);
             }
@@ -735,6 +874,13 @@ impl Ui {
             .when(!g.installed, |d| {
                 d.child(div().absolute().inset_0().rounded(s.p(14.)).bg(rgb(BG)).opacity(if focused { 0.05 } else { 0.4 }))
             })
+            .when_some(self.core.downloads.get(&g.id()).filter(|_| !g.installed).copied(), |d, dl| {
+                let part = if dl.total > 0 { (dl.done as f32 / dl.total as f32).clamp(0., 1.) } else { 0. };
+                d.child(
+                    div().absolute().left(s.p(14.)).right(s.p(14.)).bottom(s.p(14.)).h(s.p(8.)).rounded(s.p(4.)).bg(black().opacity(0.6))
+                        .child(div().h_full().w(relative(part)).rounded(s.p(4.)).bg(rgb(if dl.paused { DIM } else { ACCENT }))),
+                )
+            })
     }
 
     fn home(&mut self, s: S, vw: f32, dt: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -754,7 +900,11 @@ impl Ui {
         if let Some(g) = self.core.focused().cloned() {
             let sub: Vec<String> = [
                 g.store.name().to_string(),
-                if g.installed { "Installed".into() } else { "Not installed".into() },
+                match self.core.downloads.get(&g.id()) {
+                    _ if g.installed => "Installed".into(),
+                    Some(d) => d.text(),
+                    None => "Not installed".into(),
+                },
                 played_text(&g),
             ].into_iter().filter(|t| !t.is_empty()).collect();
             out = out.child(
@@ -1152,7 +1302,8 @@ impl Ui {
         let body = match m {
             Modal::Game { id, sel } => {
                 let g = self.core.find(&id)?.clone();
-                let sub = [g.store.name().to_string(), played_text(&g)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ·  ");
+                let progress = self.core.downloads.get(&id).filter(|_| !g.installed).map(|d| d.text()).unwrap_or_default();
+                let sub = [g.store.name().to_string(), progress, played_text(&g)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ·  ");
                 let items = self.core.actions(&id).into_iter().map(|a| a.1.to_string()).collect();
                 self.menu(s, g.title, sub, items, sel, cx)
             }

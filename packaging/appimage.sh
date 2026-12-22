@@ -8,6 +8,7 @@ bin=$(realpath "$1"); cd "$(dirname "$0")/.."
 v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 arch=x86_64; multi=$arch-linux-gnu
 tools=$PWD/dist/appimage-tools; app=$PWD/dist/AppDir
+command -v patchelf >/dev/null || { echo "Install patchelf first" >&2; exit 1; }
 mkdir -p "$tools"; rm -rf "$app"
 
 get() { # name url sha256

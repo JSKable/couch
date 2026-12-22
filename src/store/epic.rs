@@ -246,7 +246,7 @@ mod tests {
         }
         let mut found = vec![];
         item_files(&root, 4, &mut found);
-        let mut names: Vec<_> = found.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<_> = found.iter().map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")).collect();
         names.sort();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(names, ["5.item", "x/Manifests/1.item"]);

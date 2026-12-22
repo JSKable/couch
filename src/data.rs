@@ -192,6 +192,40 @@ impl Default for Prefs {
     }
 }
 
+/// A game the Steam client on this computer is downloading for Couch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Download {
+    pub done: u64,
+    pub total: u64,
+    pub paused: bool,
+    /// In Steam's download list, waiting or running.
+    pub queued: bool,
+    pub installed: bool,
+    pub seconds_left: u32,
+}
+
+impl Download {
+    /// Like "Downloading 42% · 3 min left".
+    pub fn text(&self) -> String {
+        let pct = if self.total > 0 { (self.done * 100 / self.total).min(99) } else { 0 };
+        if self.installed {
+            "Installed".into()
+        } else if self.paused {
+            format!("Download paused at {pct}%")
+        } else if self.total == 0 || (self.done == 0 && self.seconds_left == 0) {
+            "Waiting to download".into()
+        } else {
+            let left = match self.seconds_left {
+                0 => String::new(),
+                s if s < 90 => "  ·  under 2 min left".into(),
+                s if s < 5400 => format!("  ·  {} min left", s.div_ceil(60)),
+                s => format!("  ·  {} h {} min left", s / 3600, s % 3600 / 60),
+            };
+            format!("Downloading {pct}%{left}")
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Token {
     pub access: String,

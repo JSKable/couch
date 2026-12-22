@@ -3,12 +3,12 @@
 
 use crate::{
     apps::Item,
-    data::{AppEntry, AppKind, Bookmark, Game, Prefs, Store},
+    data::{AppEntry, AppKind, Bookmark, Download, Game, Prefs, Store},
     input::Nav,
     launch::Power,
     osk::{Osk, Out},
 };
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -85,6 +85,8 @@ impl Setting {
 pub enum GameAct {
     Play,
     Install,
+    /// Pauses or resumes a download Couch started.
+    Pause,
     Favourite,
     Hide,
     StorePage,
@@ -138,6 +140,8 @@ pub enum Modal {
 pub enum Effect {
     Play(String),
     Install(String),
+    /// The game, and whether to pause (or else resume) its download.
+    Pause(String, bool),
     Browse(String),
     OpenApp(String),
     /// Looks for the web app's icon.
@@ -184,6 +188,8 @@ pub struct Core {
     pub app: usize,
     pub setting: usize,
     pub modal: Option<Modal>,
+    /// Steam downloads Couch started, by game id.
+    pub downloads: HashMap<String, Download>,
 }
 
 impl Core {
@@ -191,6 +197,7 @@ impl Core {
         let mut c = Core {
             games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: 0,
             on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, app: 0, setting: 0, modal: None,
+            downloads: HashMap::new(),
         };
         c.rebuild();
         c
@@ -290,7 +297,11 @@ impl Core {
     pub fn actions(&self, id: &str) -> Vec<(GameAct, &'static str)> {
         let Some(g) = self.find(id) else { return vec![] };
         vec![
-            if g.installed { (GameAct::Play, "Play") } else { (GameAct::Install, "Install") },
+            match self.downloads.get(id) {
+                _ if g.installed => (GameAct::Play, "Play"),
+                Some(d) => (GameAct::Pause, if d.paused { "Resume download" } else { "Pause download" }),
+                None => (GameAct::Install, "Install"),
+            },
             (GameAct::Favourite, if self.prefs.favourites.contains(id) { "Remove from favourites" } else { "Add to favourites" }),
             (GameAct::Hide, if self.prefs.hidden.contains(id) { "Show in library" } else { "Hide from library" }),
             (GameAct::StorePage, "Open store page"),
@@ -571,6 +582,11 @@ impl Core {
                         }
                         GameAct::Install => {
                             fx.push(Effect::Install(id.clone()));
+                            false
+                        }
+                        GameAct::Pause => {
+                            let paused = self.downloads.get(id.as_str()).is_some_and(|d| d.paused);
+                            fx.push(Effect::Pause(id.clone(), !paused));
                             false
                         }
                         GameAct::StorePage => {
@@ -895,6 +911,21 @@ mod tests {
     }
 
     /// A basic remote has arrows, OK and Back. Everything must be reachable with those.
+    #[test]
+    fn downloads_can_be_paused_and_resumed() {
+        let mut c = core();
+        let id = c.games.iter().find(|g| !g.installed).unwrap().id();
+        assert_eq!(c.actions(&id)[0], (GameAct::Install, "Install"));
+        c.downloads.insert(id.clone(), Download { queued: true, ..Default::default() });
+        assert_eq!(c.actions(&id)[0], (GameAct::Pause, "Pause download"));
+        c.modal = Some(Modal::Game { id: id.clone(), sel: 0 });
+        assert_eq!(c.nav(Nav::Select), [Effect::Pause(id.clone(), true)]);
+        c.downloads.get_mut(&id).unwrap().paused = true;
+        assert_eq!(c.actions(&id)[0], (GameAct::Pause, "Resume download"));
+        c.modal = Some(Modal::Game { id: id.clone(), sel: 0 });
+        assert_eq!(c.nav(Nav::Select), [Effect::Pause(id, false)]);
+    }
+
     #[test]
     fn remote_reaches_every_screen() {
         let mut c = core();

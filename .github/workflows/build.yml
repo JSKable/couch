@@ -53,7 +53,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             pkg-config file libwebkit2gtk-4.1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good librsvg2-common
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good librsvg2-common patchelf
       - uses: actions/checkout@v4
       - run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal

@@ -1,7 +1,7 @@
 //! Steam: QR sign-in, owned games through the Web API, installed games from disk.
 
 use super::{Failure, HTTP, json, s};
-use crate::data::{Game, Store, Token};
+use crate::data::{Download, Game, Store, Token};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json as j};
@@ -214,6 +214,118 @@ pub fn owned(t: &Token) -> Result<Vec<Game>> {
 }
 
 /// Looks up cover and background addresses. Newer games keep them under hashed names.
+// ---- Installing through the Steam client ----
+//
+// What the Steam mobile app's "remote downloads" use: Steam's servers pass the request to the Steam
+// client signed in on this computer, which downloads in the background without showing a window.
+// Valve does not document it; the messages are in SteamTracking/Protobufs
+// (webui/service_clientcomm.proto). It may refuse Couch's kind of sign-in, so callers fall back to
+// Steam's own install dialog.
+
+const COMM: &str = "https://api.steampowered.com/IClientCommService";
+
+/// Steam's answer to a request: its result code is in a header, and 1 means it was done.
+fn comm_reply(r: ureq::http::Response<ureq::Body>, what: &str) -> Result<Value> {
+    let code = r.headers().get("x-eresult").and_then(|v| v.to_str().ok()?.parse::<u32>().ok()).unwrap_or(1);
+    if code != 1 {
+        bail!("Steam refused to {what} (code {code})");
+    }
+    Ok(json(r, what)?["response"].clone())
+}
+
+fn comm_get(t: &Token, method: &str, query: &[(&str, String)]) -> Result<Value> {
+    let mut req = HTTP.get(format!("{COMM}/{method}/v1/")).query("access_token", &t.access);
+    for (k, v) in query {
+        req = req.query(*k, v);
+    }
+    comm_reply(req.call().map_err(|_| anyhow!("could not reach Steam"))?, "read the downloads")
+}
+
+fn comm_post(t: &Token, method: &str, form: &[(&str, String)]) -> Result<()> {
+    let r = HTTP
+        .post(format!("{COMM}/{method}/v1/"))
+        .query("access_token", &t.access)
+        .send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
+        .map_err(|_| anyhow!("could not reach Steam"))?;
+    comm_reply(r, "start the download").map(drop)
+}
+
+/// A number that Steam may send as text, as it does for 64-bit values.
+fn num(v: &Value) -> u64 {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0)
+}
+
+/// This computer's name, as the Steam client reports it.
+fn computer_name() -> String {
+    #[cfg(windows)]
+    return std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(not(windows))]
+    fs::read_to_string("/proc/sys/kernel/hostname").or_else(|_| fs::read_to_string("/etc/hostname")).unwrap_or_default().trim().to_string()
+}
+
+/// The Steam client signed in on this computer. Only one with this computer's name is used, so a
+/// game is never sent to another PC on the same account.
+pub fn this_pc(t: &Token) -> Result<u64> {
+    pick_pc(&comm_get(t, "GetAllClientLogonInfo", &[])?, &computer_name())
+        .ok_or_else(|| anyhow!("Steam is not running on this computer, or is signed in to another account"))
+}
+
+fn pick_pc(v: &Value, me: &str) -> Option<u64> {
+    let sessions = v["sessions"].as_array()?;
+    let mut mine = sessions.iter().filter(|c| !me.is_empty() && s(&c["machine_name"]).eq_ignore_ascii_case(me));
+    let pc = mine.next()?;
+    // Two computers with this name: no way to tell which one is this one.
+    if mine.next().is_some() {
+        return None;
+    }
+    Some(num(&pc["client_instanceid"])).filter(|id| *id != 0)
+}
+
+/// Where a download stands. Steam answers an install request even when it queued nothing, so a
+/// download only counts once it shows up here.
+pub fn download(t: &Token, pc: u64, appid: &str) -> Result<Download> {
+    let v = comm_get(t, "GetClientAppList", &[
+        ("fields", "all".into()),
+        ("filters", "none".into()),
+        ("client_instanceid", pc.to_string()),
+        ("filter_appids[0]", appid.into()),
+    ])?;
+    Ok(parse_download(&v, appid))
+}
+
+fn parse_download(v: &Value, appid: &str) -> Download {
+    let apps = v["apps"].as_array().cloned().unwrap_or_default();
+    let Some(a) = apps.iter().find(|a| s(&a["appid"]) == appid) else { return Download::default() };
+    let queue = a["queue_position"].as_i64().unwrap_or(-1);
+    Download {
+        done: num(&a["bytes_downloaded"]),
+        total: num(&a["bytes_to_download"]),
+        paused: a["download_paused"] == true,
+        queued: queue >= 0 || a["changing"] == true || num(&a["bytes_to_download"]) > 0,
+        installed: a["installed"] == true && a["changing"] != true,
+        seconds_left: num(&a["estimated_seconds_remaining"]) as u32,
+    }
+}
+
+/// Asks the Steam client on this computer to install a game, and returns that client.
+pub fn install(t: &Token, appid: &str) -> Result<u64> {
+    let pc = this_pc(t)?;
+    comm_post(t, "InstallClientApp", &[("appid", appid.into()), ("client_instanceid", pc.to_string())])?;
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let d = download(t, pc, appid)?;
+        if d.queued || d.installed {
+            return Ok(pc);
+        }
+    }
+    bail!("Steam did not start the download")
+}
+
+pub fn set_paused(t: &Token, pc: u64, appid: &str, paused: bool) -> Result<()> {
+    let action = if paused { "0" } else { "1" };
+    comm_post(t, "SetClientAppUpdateState", &[("appid", appid.into()), ("action", action.into()), ("client_instanceid", pc.to_string())])
+}
+
 pub fn add_art(games: &mut [Game]) {
     let ids: Vec<u64> = games.iter().filter(|g| g.cover.is_none()).filter_map(|g| g.key.parse().ok()).collect();
     let found: HashMap<String, (Option<String>, Option<String>)> =
@@ -368,6 +480,33 @@ mod tests {
     }
 
     /// Talks to Steam. Starts a sign-in that nobody approves.
+    #[test]
+    fn reads_steam_downloads() {
+        let v = j!({"apps": [
+            {"appid": 10, "installed": true},
+            {"appid": 20, "bytes_downloaded": "500", "bytes_to_download": "2000", "queue_position": 0, "estimated_seconds_remaining": 600, "changing": true},
+            {"appid": 30, "bytes_downloaded": "5", "bytes_to_download": "10", "download_paused": true, "changing": true},
+        ]});
+        assert_eq!(parse_download(&v, "10"), Download { installed: true, ..Default::default() });
+        let d = parse_download(&v, "20");
+        assert_eq!((d.done, d.total, d.queued, d.installed, d.text().as_str()), (500, 2000, true, false, "Downloading 25%  ·  10 min left"));
+        assert_eq!(parse_download(&v, "30").text(), "Download paused at 50%");
+        assert_eq!(parse_download(&v, "40"), Download::default(), "not in the list at all");
+    }
+
+    #[test]
+    fn only_uses_this_computer() {
+        let v = j!({"sessions": [
+            {"client_instanceid": "111", "machine_name": "LIVING-ROOM"},
+            {"client_instanceid": "222", "machine_name": "office"},
+        ]});
+        assert_eq!(pick_pc(&v, "living-room"), Some(111));
+        assert_eq!(pick_pc(&v, "laptop"), None);
+        assert_eq!(pick_pc(&v, ""), None);
+        let twins = j!({"sessions": [{"client_instanceid": "1", "machine_name": "pc"}, {"client_instanceid": "2", "machine_name": "PC"}]});
+        assert_eq!(pick_pc(&twins, "pc"), None);
+    }
+
     #[test]
     #[ignore = "network"]
     fn live_qr_and_art() {
