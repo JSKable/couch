@@ -9,15 +9,22 @@ pub enum Store {
     Steam,
     Epic,
     Gog,
+    Microsoft,
+    /// Games the user added, which have no launcher.
+    Other,
 }
 
 impl Store {
-    pub const ALL: [Store; 3] = [Store::Steam, Store::Epic, Store::Gog];
+    pub const ALL: [Store; 5] = [Store::Steam, Store::Epic, Store::Gog, Store::Microsoft, Store::Other];
+    /// The ones Couch can sign in to.
+    pub const ACCOUNTS: [Store; 3] = [Store::Steam, Store::Epic, Store::Gog];
     pub fn name(self) -> &'static str {
         match self {
             Store::Steam => "Steam",
             Store::Epic => "Epic Games",
             Store::Gog => "GOG",
+            Store::Microsoft => "Microsoft Store",
+            Store::Other => "No launcher",
         }
     }
     pub fn id(self) -> &'static str {
@@ -25,10 +32,12 @@ impl Store {
             Store::Steam => "steam",
             Store::Epic => "epic",
             Store::Gog => "gog",
+            Store::Microsoft => "microsoft",
+            Store::Other => "other",
         }
     }
     pub fn parse(s: &str) -> Option<Store> {
-        Self::ALL.into_iter().find(|x| x.id() == s)
+        Self::ACCOUNTS.into_iter().find(|x| x.id() == s)
     }
 }
 
@@ -43,7 +52,7 @@ pub struct Exec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Game {
     pub store: Store,
-    /// Steam app id, Epic app name or GOG product id.
+    /// Steam app id, Epic app name, GOG product id, the name Windows starts a Store app by, or a number for added games.
     pub key: String,
     pub title: String,
     #[serde(default)]
@@ -57,7 +66,7 @@ pub struct Game {
     pub cover: Option<String>,
     #[serde(default)]
     pub hero: Option<String>,
-    /// Epic: `namespace:catalogItemId`.
+    /// Epic: `namespace:catalogItemId`. Microsoft Store: the product id.
     #[serde(default)]
     pub catalog: Option<String>,
     #[serde(default)]
@@ -79,6 +88,11 @@ impl Game {
             Store::Steam => format!("https://store.steampowered.com/app/{}", self.key),
             Store::Epic => format!("https://store.epicgames.com/browse?q={}", enc(&self.title)),
             Store::Gog => format!("https://www.gog.com/games?query={}", enc(&self.title)),
+            Store::Microsoft => match &self.catalog {
+                Some(id) => format!("https://apps.microsoft.com/detail/{}", enc(id)),
+                None => format!("https://apps.microsoft.com/search?query={}", enc(&self.title)),
+            },
+            Store::Other => String::new(),
         }
     }
 }
@@ -148,6 +162,8 @@ pub enum AppKind {
     /// `tv` asks the site for its TV version.
     Web { url: String, controls: Controls, tv: bool },
     Android { package: String },
+    /// A Microsoft Store app, by the name Windows starts it by.
+    Windows { aumid: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +180,8 @@ pub struct Prefs {
     pub hidden: HashSet<String>,
     pub bookmarks: Vec<Bookmark>,
     pub apps: Vec<AppEntry>,
+    /// Games without a launcher.
+    pub games: Vec<Game>,
     /// When Couch last started a game, by game id.
     pub played: HashMap<String, u64>,
 }
@@ -175,6 +193,7 @@ impl Default for Prefs {
             favourites: Default::default(),
             hidden: Default::default(),
             played: Default::default(),
+            games: Default::default(),
             apps: vec![AppEntry {
                 id: "youtube-tv".into(),
                 name: "YouTube".into(),

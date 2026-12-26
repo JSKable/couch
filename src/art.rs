@@ -5,12 +5,22 @@ use gpui::RenderImage;
 use image::{DynamicImage, Frame, imageops::FilterType};
 use std::{fs, sync::Arc};
 
+fn file(id: &str, hero: bool) -> std::path::PathBuf {
+    let name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    data::dir().join("art").join(format!("{name}-{}.jpg", if hero { "hero" } else { "cover" }))
+}
+
+/// Removes a game's saved images.
+pub fn forget(id: &str) {
+    for hero in [true, false] {
+        let _ = fs::remove_file(file(id, hero));
+    }
+}
+
 /// Loads an image, from disk if possible. Blocks, so call it from a worker thread.
 pub fn load(id: &str, url: &str, hero: bool) -> Option<Arc<RenderImage>> {
-    let dir = data::dir().join("art");
-    let _ = fs::create_dir_all(&dir);
-    let name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let path = dir.join(format!("{name}-{}.jpg", if hero { "hero" } else { "cover" }));
+    let path = file(id, hero);
+    let _ = fs::create_dir_all(path.parent()?);
     if let Some(img) = fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
         return Some(to_gpui(img));
     }

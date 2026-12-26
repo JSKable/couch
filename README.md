@@ -53,6 +53,9 @@ The on-screen keyboard opens by itself when you click a text box.
   the controller, and choose Close.
 - **Ask for the TV version**: some sites have one, such as `youtube.com/tv`, which is there from the start.
 
+**Add Store app** (Windows) lists the Microsoft Store apps on the PC, such as Netflix or Spotify, and makes a tile for the one
+you choose.
+
 **Add Android app** installs an APK file from Downloads, your home folder or a USB drive. A PC needs another program to run
 Android apps, which Couch controls for you:
 
@@ -96,6 +99,17 @@ Couch hands games to the program that runs them:
 | Steam | Steam | Steam (package or Flatpak) |
 | Epic Games | Epic Games Launcher | Epic Games Launcher (Linux preview), [Heroic](https://heroicgameslauncher.com), or Legendary |
 | GOG | Started directly; GOG Galaxy to install | GOG's Linux installers, or Heroic |
+| Microsoft Store and Xbox app | Windows itself | |
+| Games without a launcher | Started directly | Started directly; Windows games through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) or Wine |
+
+**Microsoft Store games** need no sign-in: Couch finds the ones installed on the PC. To tell games from apps and get their
+artwork, it looks up the names of the installed Store packages in Microsoft's public catalogue. Games that you own or could
+play with Game Pass but have not installed do not show up; install them in the Xbox app or the Store first.
+
+**Games without a launcher**: in Library, go right to **+ Add game**. Choose from the programs installed on the computer, or
+browse to the game's file: a program, shortcut or batch file on Windows; a program, script, AppImage, `.desktop` file or
+Windows `.exe` on Linux. If Steam sells a game with exactly that name, Couch uses its cover. Rename or remove the game in its
+menu; removing it never deletes the game.
 
 On Linux, Couch uses Epic's own launcher for the games it installed, and for new installs when it is there; otherwise
 Heroic. Epic's Linux launcher is still a preview, and Couch has not yet been tried with it and a real account.

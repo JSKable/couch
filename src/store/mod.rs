@@ -2,6 +2,7 @@
 
 pub mod epic;
 pub mod gog;
+pub mod microsoft;
 pub mod steam;
 
 use crate::data::{self, Game, Store, Token, Tokens};
@@ -60,6 +61,8 @@ pub fn installed(store: Store) -> Vec<Game> {
         Store::Steam => steam::installed(),
         Store::Epic => epic::installed(),
         Store::Gog => gog::installed(),
+        Store::Microsoft => microsoft::installed(),
+        Store::Other => vec![],
     }
 }
 
@@ -68,6 +71,7 @@ pub fn finish_login(store: Store, code: &str) -> Result<Token> {
         Store::Epic => epic::login(code),
         Store::Gog => gog::login(code),
         Store::Steam => bail!("Steam signs in with a QR code"),
+        Store::Microsoft | Store::Other => bail!("{} has no sign-in", store.name()),
     };
     r.map_err(|f| match f {
         Failure::SignedOut => anyhow!("{} did not accept the sign-in. Please try again.", store.name()),
@@ -83,6 +87,7 @@ pub fn fresh(store: Store, t: &Token) -> Result<Token, Failure> {
         Store::Steam => steam::refresh(t),
         Store::Epic => epic::refresh(t),
         Store::Gog => gog::refresh(t),
+        Store::Microsoft | Store::Other => Ok(t.clone()),
     }
 }
 
@@ -91,6 +96,7 @@ pub fn owned(store: Store, t: &Token) -> Result<Vec<Game>> {
         Store::Steam => steam::owned(t),
         Store::Epic => epic::owned(t),
         Store::Gog => gog::owned(t),
+        Store::Microsoft | Store::Other => Ok(vec![]),
     }
 }
 
@@ -104,6 +110,12 @@ pub struct Sync {
 
 /// Refreshes one store. If the network fails, the cached library is kept.
 pub fn sync(store: Store, tokens: &Tokens, cached: Vec<Game>) -> Sync {
+    if store == Store::Other {
+        // Only whether each game is still there can change.
+        let there = |g: &Game| g.exec.as_ref().is_some_and(|e| std::path::Path::new(&e.program).exists());
+        let games = cached.into_iter().map(|g| Game { installed: there(&g), ..g }).collect();
+        return Sync { store, games, token: None, error: None };
+    }
     let local = installed(store);
     let Some(t) = tokens.get(&store) else {
         return Sync { store, games: finish(store, vec![], local), token: None, error: None };

@@ -33,7 +33,9 @@ pub enum Msg {
     /// Start has been held for a second.
     StartHeld,
     Icon(String),
-    Listed(Option<std::path::PathBuf>, Vec<apps::Item>),
+    Listed(Pick, Option<std::path::PathBuf>, Vec<apps::Item>),
+    /// The cover and background found for an added game, and the title they are for.
+    Art(String, String, (Option<String>, Option<String>)),
     ApkAdded(Result<AppEntry, String>),
     AndroidOpened(Result<(), String>),
     AppRemoved(Result<(), String>),
@@ -195,7 +197,7 @@ impl Ui {
         };
         ui.sync(&Store::ALL);
         for a in ui.core.prefs.apps.clone() {
-            if matches!(a.kind, AppKind::Web { .. }) && !apps::icon_file(&a.id).is_file() {
+            if !matches!(a.kind, AppKind::Android { .. }) && !apps::icon_file(&a.id).is_file() {
                 ui.effect(Effect::FetchIcon(a.id), window, cx);
             }
         }
@@ -270,7 +272,7 @@ impl Ui {
             Some(t) => drop(self.tokens.insert(s, t)),
             None => drop(self.tokens.remove(&s)),
         }
-        self.core.signed_in = Store::ALL.into_iter().filter(|s| self.tokens.contains_key(s)).collect();
+        self.core.signed_in = Store::ACCOUNTS.into_iter().filter(|s| self.tokens.contains_key(s)).collect();
         data::save_tokens(&self.tokens);
     }
 
@@ -302,7 +304,11 @@ impl Ui {
                         self.set_token(s.store, t);
                     }
                 }
-                self.core.replace_store(s.store, s.games);
+                if s.store == Store::Other {
+                    self.core.check_added(&s.games);
+                } else {
+                    self.core.replace_store(s.store, s.games);
+                }
                 data::save("library.json", &self.core.games);
                 if let Some(e) = s.error {
                     self.toast(e, true, cx);
@@ -358,7 +364,15 @@ impl Ui {
                 // Dropped, so that the next frame loads the new one.
                 self.art.remove(&format!("a:{id}"));
             }
-            Msg::Listed(dir, items) => self.core.listed(dir, items),
+            Msg::Listed(pick, dir, items) => self.core.listed(pick, dir, items),
+            Msg::Art(id, title, art) => {
+                // Renamed again since: another search is on its way.
+                if self.core.find(&id).is_some_and(|g| g.title == title) {
+                    self.forget_art(&id);
+                    self.core.set_art(&id, art);
+                    data::save("prefs.json", &self.core.prefs);
+                }
+            }
             Msg::ApkAdded(r) => {
                 self.working = None;
                 match r {
@@ -558,10 +572,18 @@ impl Ui {
             Effect::Browse(url) => self.browser(Opts { url: Some(url), ..Opts::default() }),
             Effect::OpenApp(id) => self.open_app(&id, cx),
             Effect::FetchIcon(id) => {
-                let Some(AppKind::Web { url, .. }) = self.core.find_app(&id).map(|a| a.kind.clone()) else { return };
+                let Some(kind) = self.core.find_app(&id).map(|a| a.kind.clone()) else { return };
                 if !self.demo {
                     let tx = self.tx.clone();
-                    std::thread::spawn(move || apps::fetch_web_icon(&id, &url) && tx.unbounded_send(Msg::Icon(id)).is_ok());
+                    std::thread::spawn(move || {
+                        let found = match &kind {
+                            AppKind::Web { url, .. } => apps::fetch_web_icon(&id, url),
+                            AppKind::Windows { aumid } => store::microsoft::icon(aumid)
+                                .and_then(|b| image::load_from_memory(&b).ok()).and_then(|i| apps::save_icon(&id, i)).is_some(),
+                            AppKind::Android { .. } => false,
+                        };
+                        found && tx.unbounded_send(Msg::Icon(id)).is_ok()
+                    });
                 }
             }
             Effect::PickApk => {
@@ -570,17 +592,26 @@ impl Ui {
                 } else if self.working.is_some() {
                     self.toast("Wait for the current app to finish", true, cx);
                 } else {
-                    self.core.modal = Some(Modal::Files { dir: None, items: None, sel: 0 });
-                    self.effect(Effect::List(None), window, cx);
+                    self.core.modal = Some(Modal::Files { pick: Pick::Apk, dir: None, items: None, sel: 0 });
+                    self.effect(Effect::List(Pick::Apk, None), window, cx);
                 }
             }
-            Effect::List(dir) => {
+            Effect::List(pick, dir) => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let items = dir.as_deref().map_or_else(apps::places, apps::list);
-                    tx.unbounded_send(Msg::Listed(dir, items))
+                    let items = apps::list(pick, dir.as_deref());
+                    tx.unbounded_send(Msg::Listed(pick, dir, items))
                 });
             }
+            Effect::FindArt(id) => {
+                let Some(title) = self.core.find(&id).map(|g| g.title.clone()).filter(|_| !self.demo) else { return };
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let art = steam::art_for(&title).unwrap_or_default();
+                    tx.unbounded_send(Msg::Art(id, title, art))
+                });
+            }
+            Effect::ForgetArt(id) => self.forget_art(&id),
             Effect::AddApk(path) => {
                 let tx = self.tx.clone();
                 self.working = Some("Installing the app…".into());
@@ -693,6 +724,13 @@ impl Ui {
         let Some(a) = self.core.find_app(id).cloned() else { return };
         match a.kind {
             AppKind::Web { url, controls, tv } => self.browser(Opts { url: Some(url), app: Some(a.name), controls, tv, sign_in: None }),
+            AppKind::Windows { aumid } => match launch::app(&aumid) {
+                Ok(()) => {
+                    self.busy_until = Some(Instant::now() + Duration::from_secs(3));
+                    self.toast(format!("Starting {}…", a.name), false, cx);
+                }
+                Err(e) => self.toast(e.to_string(), true, cx),
+            },
             AppKind::Android { package } => {
                 if self.working.is_some() {
                     return;
@@ -735,6 +773,12 @@ impl Ui {
         let id = g.id();
         self.load_art(key, move || art::load(&id, &url, hero), cx);
         None
+    }
+
+    fn forget_art(&mut self, id: &str) {
+        art::forget(id);
+        self.art.remove(&format!("c:{id}"));
+        self.art.remove(&format!("h:{id}"));
     }
 
     fn icon(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
@@ -962,19 +1006,19 @@ impl Ui {
         let w = (vw - 180. - gap * (COLS - 1) as f32) / COLS as f32;
         let (h, step) = (w * 1.5, w * 1.5 + 78.);
         let mut chips = div().absolute().left(s.p(90.)).top(s.p(150.)).flex().items_center().gap(s.p(12.));
-        for (i, f) in Filter::ALL.iter().enumerate() {
-            let on = self.core.on_filters && !self.core.on_tabs && i == self.core.filter;
+        for (i, f) in self.core.filters().into_iter().enumerate() {
+            let on = self.core.on_filters && !self.core.on_tabs && f == self.core.filter;
             let label = match f {
                 Filter::Search if !self.core.query.is_empty() => format!("Search: {}", self.core.query),
                 f => f.name().into(),
             };
             chips = chips.child(
-                chip(s, label, on, i == self.core.filter).id(("chip", i)).on_click(cx.listener(move |ui, _, _, cx| {
+                chip(s, label, on, f == self.core.filter).id(("chip", i)).on_click(cx.listener(move |ui, _, window, cx| {
                     ui.core.on_tabs = false;
-                    ui.core.set_filter(i);
+                    ui.core.set_filter(f);
                     ui.core.on_filters = true;
-                    if Filter::ALL[i] == Filter::Search {
-                        ui.core.nav(Nav::Select);
+                    if matches!(f, Filter::Search | Filter::Add) {
+                        ui.press(Nav::Select, window, cx);
                     }
                     cx.notify();
                 })),
@@ -990,10 +1034,11 @@ impl Ui {
         let scroll = self.ease("grid", (row * step - (view - step) / 2.).clamp(0., max), dt, window, cx);
         let mut grid = div().absolute().left_0().right_0().top(s.p(TOP)).bottom_0().overflow_hidden();
         if n == 0 {
-            let text = match Filter::ALL[self.core.filter] {
+            let text = match self.core.filter {
                 Filter::Favourites => "No favourites yet. Open a game and choose “Add to favourites”.",
                 Filter::Hidden => "No hidden games.",
                 Filter::Search => "Nothing matches that search.",
+                Filter::Add => "Add a game that has no launcher: press OK to choose its program.",
                 _ => "No games here yet. Sign in under Settings to fill your library.",
             };
             grid = grid.child(div().absolute().left(s.p(90.)).top(s.p(60.)).text_size(s.p(30.)).text_color(rgb(DIM)).child(text));
@@ -1074,11 +1119,12 @@ impl Ui {
                 None => {
                     let plus = div().size(s.p(110.)).rounded(s.p(26.)).bg(rgb(RAISED)).flex().items_center().justify_center()
                         .text_size(s.p(76.)).text_color(rgb(ACCENT)).child("+");
-                    (APP_ADD[k].to_string(), plus, if k == 0 { "Any website" } else { "From an APK file" }.to_string())
+                    (APP_ADD[k].to_string(), plus, ["Any website", "From an APK file", "Microsoft Store"][k].to_string())
                 }
                 Some(a) => {
                     let sub = match &a.kind {
                         AppKind::Android { .. } => "Android".into(),
+                        AppKind::Windows { .. } => "Microsoft Store".into(),
                         AppKind::Web { url, .. } => url::Url::parse(url).ok()
                             .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_default(),
                     };
@@ -1108,9 +1154,17 @@ impl Ui {
             .child(grid)
     }
 
-    fn files(&self, s: S, dir: Option<std::path::PathBuf>, items: Option<Vec<apps::Item>>, sel: usize, cx: &mut Context<Self>) -> Div {
+    fn files(&self, s: S, pick: Pick, dir: Option<std::path::PathBuf>, items: Option<Vec<apps::Item>>, sel: usize, cx: &mut Context<Self>) -> Div {
         const SHOWN: usize = 7;
-        let place = dir.map_or("Where is the APK file?".to_string(), |d| {
+        let (title, start, none, button) = match pick {
+            Pick::Apk => ("Add Android app", "Where is the APK file?", "There are no folders or APK files here. Press Back to go up.", "Install"),
+            Pick::Game => ("Add game", "Where is the game?", "There are no folders or programs here. Press Back to go up.", "Add"),
+            Pick::StoreApp => ("Add Store app", "Apps from the Microsoft Store on this PC", "No apps from the Microsoft Store were found.", "Add"),
+        };
+        let place = dir.map_or(start.to_string(), |d| {
+            if d == std::path::Path::new(crate::own::PROGRAMS) {
+                return "Installed programs".into();
+            }
             // Paths in the home folder read better from there.
             let near = dirs::home_dir().and_then(|h| d.strip_prefix(&h).map(|p| std::path::Path::new("~").join(p)).ok());
             near.unwrap_or(d).display().to_string()
@@ -1118,7 +1172,7 @@ impl Ui {
         let n = items.as_ref().map_or(0, Vec::len);
         let note = match &items {
             None => "Reading…",
-            Some(i) if i.is_empty() => "There are no folders or APK files here. Press Back to go up.",
+            Some(i) if i.is_empty() => none,
             _ => "",
         };
         let first = sel.saturating_sub(SHOWN / 2).min(n.saturating_sub(SHOWN));
@@ -1130,7 +1184,7 @@ impl Ui {
                 div().h(s.p(72.)).px(s.p(28.)).rounded(s.p(14.)).flex().items_center().justify_between().gap(s.p(20.)).text_size(s.p(27.)).bg(rgb(RAISED))
                     .when(i == sel, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).font_weight(FontWeight::BOLD))
                     .child(div().min_w_0().truncate().child(label))
-                    .when(!item.folder, |d| d.child(div().text_size(s.p(22.)).child("Install")))
+                    .when(!item.folder, |d| d.child(div().text_size(s.p(22.)).child(button)))
                     .id(("file", i)).on_click(Self::click(cx, move |c| {
                         if let Some(Modal::Files { sel, .. }) = &mut c.modal {
                             *sel = i;
@@ -1139,7 +1193,7 @@ impl Ui {
             );
         }
         panel(s).w(s.p(1100.)).gap(s.p(12.))
-            .child(div().text_size(s.p(40.)).font_weight(FontWeight::BOLD).child("Add Android app"))
+            .child(div().text_size(s.p(40.)).font_weight(FontWeight::BOLD).child(title))
             .child(div().mb(s.p(14.)).text_size(s.p(24.)).text_color(rgb(DIM)).truncate().child(place))
             .child(list)
             .child(div().h(s.p(30.)).text_size(s.p(22.)).text_color(rgb(DIM)).child(if n > SHOWN { format!("{} of {n}", sel + 1) } else { String::new() }))
@@ -1303,7 +1357,10 @@ impl Ui {
             Modal::Game { id, sel } => {
                 let g = self.core.find(&id)?.clone();
                 let progress = self.core.downloads.get(&id).filter(|_| !g.installed).map(|d| d.text()).unwrap_or_default();
-                let sub = [g.store.name().to_string(), progress, played_text(&g)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ·  ");
+                let file = g.exec.as_ref().filter(|_| g.store == Store::Other).map(|e| {
+                    if g.installed { e.program.clone() } else { format!("Not found: {}", e.program) }
+                });
+                let sub = [file.unwrap_or(g.store.name().to_string()), progress, played_text(&g)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ·  ");
                 let items = self.core.actions(&id).into_iter().map(|a| a.1.to_string()).collect();
                 self.menu(s, g.title, sub, items, sel, cx)
             }
@@ -1312,11 +1369,12 @@ impl Ui {
                 let sub = match &a.kind {
                     AppKind::Web { url, .. } => url.clone(),
                     AppKind::Android { package } => package.clone(),
+                    AppKind::Windows { .. } => "Microsoft Store".into(),
                 };
                 let items = self.core.app_actions(&id).into_iter().map(|a| a.1).collect();
                 self.menu(s, a.name, sub, items, sel, cx)
             }
-            Modal::Files { dir, items, sel } => self.files(s, dir, items, sel, cx),
+            Modal::Files { pick, dir, items, sel } => self.files(s, pick, dir, items, sel, cx),
             Modal::Info { title, text } => panel(s).w(s.p(860.)).gap(s.p(20.))
                 .child(div().text_size(s.p(38.)).font_weight(FontWeight::BOLD).child(title))
                 .child(div().text_size(s.p(27.)).line_height(s.p(40.)).text_color(rgb(DIM)).child(text))
@@ -1327,6 +1385,7 @@ impl Ui {
                     Ask::Power(launch::Power::Restart) => ("Restart this computer?".into(), "Anything unsaved in other programs may be lost.", "Restart"),
                     Ask::Power(_) => ("Shut down this computer?".into(), "Anything unsaved in other programs may be lost.", "Shut down"),
                     Ask::SignOut(st) => (format!("Sign out of {}?", st.name()), "Installed games stay in your library.", "Sign out"),
+                    Ask::RemoveGame(id) => (format!("Remove {}?", self.core.find(&id)?.title), "The game itself stays on this computer.", "Remove"),
                     Ask::RemoveApp(id) => {
                         let a = self.core.find_app(&id)?;
                         let detail = match a.kind {
@@ -1361,7 +1420,7 @@ impl Ui {
                     Modal::Entry { text, what, .. } => (match what {
                         Entry::Browse => "Address or search words",
                         Entry::AppAddress => "The website’s address, such as plex.tv",
-                        Entry::AppName { .. } | Entry::Rename(_) => "Name",
+                        _ => "Name",
                     }, text.clone()),
                     _ => ("Search your games", self.core.query.clone()),
                 };

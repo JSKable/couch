@@ -341,6 +341,19 @@ pub fn add_art(games: &mut [Game]) {
     }
 }
 
+/// Cover and background for a game from anywhere, if Steam sells one with exactly this name.
+pub fn art_for(title: &str) -> Option<(Option<String>, Option<String>)> {
+    let r = HTTP.get("https://store.steampowered.com/api/storesearch/").query("term", title).query("cc", "US").query("l", "english").call().ok()?;
+    let id = same_name(&json(r, "Steam search").ok()?, title)?;
+    art_batch(&[id]).remove(&id.to_string())
+}
+
+fn same_name(found: &Value, title: &str) -> Option<u64> {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = plain(title);
+    found["items"].as_array()?.iter().find(|i| !want.is_empty() && plain(&s(&i["name"])) == want)?["id"].as_u64()
+}
+
 fn art_batch(ids: &[u64]) -> HashMap<String, (Option<String>, Option<String>)> {
     let q = j!({
         "ids": ids.iter().map(|i| j!({"appid": i})).collect::<Vec<_>>(),
@@ -492,6 +505,22 @@ mod tests {
         assert_eq!((d.done, d.total, d.queued, d.installed, d.text().as_str()), (500, 2000, true, false, "Downloading 25%  ·  10 min left"));
         assert_eq!(parse_download(&v, "30").text(), "Download paused at 50%");
         assert_eq!(parse_download(&v, "40"), Download::default(), "not in the list at all");
+    }
+
+    #[test]
+    fn matches_exact_names_only() {
+        let v = j!({"items": [{"name": "Super Meat Boy 3D", "id": 2}, {"name": "Super Meat Boy™", "id": 1}]});
+        assert_eq!(same_name(&j!({"items": [{"name": "Hades II", "id": 9}]}), "Hades"), None);
+        assert_eq!(same_name(&v, "super meat-boy"), Some(1));
+        assert_eq!(same_name(&v, "Super Meat Boy 3d"), Some(2));
+        assert_eq!(same_name(&v, "?!"), None);
+    }
+
+    #[test]
+    #[ignore = "uses the network"]
+    fn live_art_by_name() {
+        assert!(matches!(art_for("super meat boy"), Some((Some(_), Some(_)))));
+        assert!(art_for("No Such Game Zzyzx").is_none());
     }
 
     #[test]

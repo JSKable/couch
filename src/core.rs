@@ -4,6 +4,7 @@
 use crate::{
     apps::Item,
     data::{AppEntry, AppKind, Bookmark, Download, Game, Prefs, Store},
+    own,
     input::Nav,
     launch::Power,
     osk::{Osk, Out},
@@ -34,27 +35,23 @@ pub enum Filter {
     Favourites,
     Hidden,
     Search,
+    /// Not a list: the button for adding a game that has no launcher.
+    Add,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 8] = [
-        Filter::All,
-        Filter::Installed,
-        Filter::Store(Store::Steam),
-        Filter::Store(Store::Epic),
-        Filter::Store(Store::Gog),
-        Filter::Favourites,
-        Filter::Hidden,
-        Filter::Search,
-    ];
     pub fn name(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::Installed => "Installed",
+            // Short, so that the whole row fits.
+            Filter::Store(Store::Epic) => "Epic",
+            Filter::Store(Store::Microsoft) => "Microsoft",
             Filter::Store(s) => s.name(),
             Filter::Favourites => "Favourites",
             Filter::Hidden => "Hidden",
             Filter::Search => "Search",
+            Filter::Add => "+ Add game",
         }
     }
 }
@@ -90,6 +87,8 @@ pub enum GameAct {
     Favourite,
     Hide,
     StorePage,
+    Rename,
+    Remove,
 }
 
 pub const POWER_ITEMS: [&str; 5] = ["Return to Couch", "Sleep", "Restart", "Shut down", "Exit Couch"];
@@ -111,6 +110,18 @@ pub enum Entry {
     AppAddress,
     AppName { url: String },
     Rename(String),
+    /// A program chosen to be added as a game.
+    GameName(PathBuf),
+    RenameGame(String),
+}
+
+/// What a file list is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Apk,
+    Game,
+    /// A Microsoft Store app; not files, but chosen the same way.
+    StoreApp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +129,7 @@ pub enum Ask {
     Power(Power),
     SignOut(Store),
     RemoveApp(String),
+    RemoveGame(String),
 }
 
 #[derive(Clone, Debug)]
@@ -131,8 +143,8 @@ pub enum Modal {
     Search { osk: Osk },
     Entry { osk: Osk, text: String, what: Entry },
     App { id: String, sel: usize },
-    /// Choosing an APK. No folder means the list of places to start from; no items, still reading.
-    Files { dir: Option<PathBuf>, items: Option<Vec<Item>>, sel: usize },
+    /// Choosing a file. No folder means the list of places to start from; no items, still reading.
+    Files { pick: Pick, dir: Option<PathBuf>, items: Option<Vec<Item>>, sel: usize },
     Info { title: String, text: String },
 }
 
@@ -144,11 +156,14 @@ pub enum Effect {
     Pause(String, bool),
     Browse(String),
     OpenApp(String),
-    /// Looks for the web app's icon.
+    /// Looks for an app's icon.
     FetchIcon(String),
     /// Checks that Android apps can run, then shows the file list.
     PickApk,
-    List(Option<PathBuf>),
+    List(Pick, Option<PathBuf>),
+    /// Looks for a cover for a game the user added or renamed.
+    FindArt(String),
+    ForgetArt(String),
     AddApk(PathBuf),
     /// Uninstalls it if it is an Android app.
     RemoveApp(AppEntry),
@@ -168,7 +183,7 @@ pub const COLS: usize = 7;
 pub const WEB_COLS: usize = 4;
 pub const APP_COLS: usize = 6;
 /// Tiles before the apps themselves.
-pub const APP_ADD: [&str; 2] = ["Add web app", "Add Android app"];
+pub const APP_ADD: &[&str] = if cfg!(windows) { &["Add web app", "Add Android app", "Add Store app"] } else { &["Add web app", "Add Android app"] };
 
 pub struct Core {
     pub games: Vec<Game>,
@@ -179,7 +194,7 @@ pub struct Core {
     pub rows: Vec<(&'static str, Vec<usize>)>,
     pub row: usize,
     pub cols: Vec<usize>,
-    pub filter: usize,
+    pub filter: Filter,
     pub on_filters: bool,
     pub list: Vec<usize>,
     pub sel: usize,
@@ -195,12 +210,44 @@ pub struct Core {
 impl Core {
     pub fn new(games: Vec<Game>, prefs: Prefs, signed_in: Vec<Store>) -> Self {
         let mut c = Core {
-            games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: 0,
+            games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: Filter::All,
             on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, app: 0, setting: 0, modal: None,
             downloads: HashMap::new(),
         };
-        c.rebuild();
+        c.show_added();
         c
+    }
+
+    /// The filters worth showing: some stores only once they have games.
+    pub fn filters(&self) -> Vec<Filter> {
+        let mut v = vec![Filter::All, Filter::Installed];
+        let has = |s: &Store| Store::ACCOUNTS.contains(s) || self.games.iter().any(|g| g.store == *s);
+        v.extend(Store::ALL.into_iter().filter(has).map(Filter::Store));
+        v.extend([Filter::Favourites, Filter::Hidden, Filter::Search, Filter::Add]);
+        v
+    }
+
+    /// Puts the games the user added in the library, replacing what was there.
+    fn show_added(&mut self) {
+        self.replace_store(Store::Other, self.prefs.games.clone());
+    }
+
+    /// Notes which added games are still on the disk. The list may have changed since `seen` was made.
+    pub fn check_added(&mut self, seen: &[Game]) {
+        for g in &mut self.prefs.games {
+            if let Some(s) = seen.iter().find(|s| s.key == g.key && s.exec == g.exec) {
+                g.installed = s.installed;
+            }
+        }
+        self.show_added();
+    }
+
+    /// The cover and background found for an added game.
+    pub fn set_art(&mut self, id: &str, (cover, hero): (Option<String>, Option<String>)) {
+        if let Some(g) = self.prefs.games.iter_mut().find(|g| g.id() == id) {
+            (g.cover, g.hero) = (cover, hero);
+            self.show_added();
+        }
     }
 
     pub fn find(&self, id: &str) -> Option<&Game> {
@@ -243,12 +290,16 @@ impl Core {
         ];
         let rows: Vec<_> = rows.into_iter().filter(|(_, v)| !v.is_empty()).collect();
 
+        if !self.filters().contains(&self.filter) {
+            self.filter = Filter::All;
+        }
         let q = self.query.trim().to_lowercase();
         self.list = (0..self.games.len())
             .filter(|&i| {
                 let (g, hidden) = (&self.games[i], self.is(&self.prefs.hidden, i));
-                match Filter::ALL[self.filter] {
+                match self.filter {
                     Filter::Hidden => hidden,
+                    Filter::Add => false,
                     _ if hidden => false,
                     Filter::All => true,
                     Filter::Installed => g.installed,
@@ -282,8 +333,8 @@ impl Core {
         }
     }
 
-    pub fn set_filter(&mut self, i: usize) {
-        self.filter = i;
+    pub fn set_filter(&mut self, f: Filter) {
+        self.filter = f;
         self.sel = 0;
         self.list.clear(); // the old position has no meaning in the new list
         self.rebuild();
@@ -296,16 +347,24 @@ impl Core {
 
     pub fn actions(&self, id: &str) -> Vec<(GameAct, &'static str)> {
         let Some(g) = self.find(id) else { return vec![] };
-        vec![
-            match self.downloads.get(id) {
-                _ if g.installed => (GameAct::Play, "Play"),
-                Some(d) => (GameAct::Pause, if d.paused { "Resume download" } else { "Pause download" }),
-                None => (GameAct::Install, "Install"),
-            },
+        let own = g.store == Store::Other;
+        let mut v = vec![];
+        match self.downloads.get(id) {
+            _ if g.installed => v.push((GameAct::Play, "Play")),
+            Some(d) => v.push((GameAct::Pause, if d.paused { "Resume download" } else { "Pause download" })),
+            None if own => {} // its file is gone, and there is nowhere to install it from
+            None => v.push((GameAct::Install, "Install")),
+        }
+        v.extend([
             (GameAct::Favourite, if self.prefs.favourites.contains(id) { "Remove from favourites" } else { "Add to favourites" }),
             (GameAct::Hide, if self.prefs.hidden.contains(id) { "Show in library" } else { "Hide from library" }),
-            (GameAct::StorePage, "Open store page"),
-        ]
+        ]);
+        if own {
+            v.extend([(GameAct::Rename, "Rename"), (GameAct::Remove, "Remove from Couch")]);
+        } else {
+            v.push((GameAct::StorePage, "Open store page"));
+        }
+        v
     }
 
     pub fn nav(&mut self, n: Nav) -> Vec<Effect> {
@@ -356,7 +415,7 @@ impl Core {
         self.tab = Tab::Library;
         self.on_tabs = false;
         self.query.clear();
-        self.set_filter(Filter::ALL.len() - 1);
+        self.set_filter(Filter::Search);
         self.modal = Some(Modal::Search { osk: Osk::new() });
     }
 
@@ -402,11 +461,14 @@ impl Core {
 
     fn nav_library(&mut self, n: Nav) -> Vec<Effect> {
         if self.on_filters {
+            let all = self.filters();
+            let at = all.iter().position(|f| *f == self.filter).unwrap_or(0);
             match n {
-                Nav::Left if self.filter > 0 => self.set_filter(self.filter - 1),
-                Nav::Right if self.filter + 1 < Filter::ALL.len() => self.set_filter(self.filter + 1),
+                Nav::Left if at > 0 => self.set_filter(all[at - 1]),
+                Nav::Right if at + 1 < all.len() => self.set_filter(all[at + 1]),
                 Nav::Up => self.on_tabs = true,
-                Nav::Select if Filter::ALL[self.filter] == Filter::Search => self.open_search(),
+                Nav::Select if self.filter == Filter::Search => self.open_search(),
+                Nav::Select if self.filter == Filter::Add => return self.pick(Pick::Game),
                 Nav::Down | Nav::Select => self.on_filters = self.list.is_empty(),
                 _ => {}
             }
@@ -448,6 +510,11 @@ impl Core {
         vec![]
     }
 
+    fn pick(&mut self, pick: Pick) -> Vec<Effect> {
+        self.modal = Some(Modal::Files { pick, dir: None, items: None, sel: 0 });
+        vec![Effect::List(pick, None)]
+    }
+
     fn ask(&mut self, what: Entry, text: &str) {
         self.modal = Some(Modal::Entry { osk: Osk::new(), text: text.into(), what });
     }
@@ -467,7 +534,8 @@ impl Core {
             (Nav::Up, _) => self.app -= APP_COLS,
             (Nav::Down, _) if self.app / APP_COLS < last / APP_COLS => self.app = (self.app + APP_COLS).min(last),
             (Nav::Select, None) if self.app == 0 => self.ask(Entry::AppAddress, ""),
-            (Nav::Select, None) => return vec![Effect::PickApk],
+            (Nav::Select, None) if self.app == 1 => return vec![Effect::PickApk],
+            (Nav::Select, None) => return self.pick(Pick::StoreApp),
             (Nav::Select, Some(id)) => self.modal = Some(Modal::App { id, sel: 0 }),
             (Nav::X, Some(id)) => return vec![Effect::OpenApp(id)],
             _ => {}
@@ -527,9 +595,9 @@ impl Core {
     }
 
     /// The answer to `Effect::List`.
-    pub fn listed(&mut self, from: Option<PathBuf>, found: Vec<Item>) {
-        if let Some(Modal::Files { dir, items, sel }) = &mut self.modal
-            && *dir == from
+    pub fn listed(&mut self, what: Pick, from: Option<PathBuf>, found: Vec<Item>) {
+        if let Some(Modal::Files { pick, dir, items, sel }) = &mut self.modal
+            && (*pick, &*dir) == (what, &from)
             && items.is_none()
         {
             (*items, *sel) = (Some(found), 0);
@@ -593,6 +661,15 @@ impl Core {
                             fx.push(Effect::Browse(self.find(id).map(Game::store_url).unwrap_or_default()));
                             true
                         }
+                        GameAct::Rename => {
+                            let title = self.find(id).map(|g| g.title.clone()).unwrap_or_default();
+                            self.ask(Entry::RenameGame(id.clone()), &title);
+                            false
+                        }
+                        GameAct::Remove => {
+                            self.modal = Some(Modal::Confirm { ask: Ask::RemoveGame(id.clone()), yes: false });
+                            false
+                        }
                         GameAct::Favourite | GameAct::Hide => {
                             let hide = *act == GameAct::Hide;
                             let set = if hide { &mut self.prefs.hidden } else { &mut self.prefs.favourites };
@@ -635,6 +712,14 @@ impl Core {
                         match ask {
                             Ask::Power(p) => fx.push(Effect::Power(*p)),
                             Ask::SignOut(s) => fx.push(Effect::SignOut(*s)),
+                            Ask::RemoveGame(id) => {
+                                self.prefs.games.retain(|g| g.id() != *id);
+                                self.prefs.favourites.remove(id);
+                                self.prefs.hidden.remove(id);
+                                self.prefs.played.remove(id);
+                                self.show_added();
+                                fx.extend([Effect::SavePrefs, Effect::ForgetArt(id.clone())]);
+                            }
                             Ask::RemoveApp(id) => {
                                 if let Some(i) = self.prefs.apps.iter().position(|a| a.id == *id) {
                                     let a = self.prefs.apps.remove(i);
@@ -671,17 +756,17 @@ impl Core {
                     _ => true,
                 }
             }
-            Modal::Files { dir, items, sel } => {
+            Modal::Files { pick, dir, items, sel } => {
                 let n_items = items.as_ref().map_or(0, Vec::len);
                 step(sel, n_items);
                 match n {
                     // Back goes up, until the places Couch started from.
                     Nav::Back | Nav::Left => match dir.take() {
                         Some(d) => {
-                            let start = crate::apps::places().iter().any(|p| p.path == d);
+                            let start = crate::apps::places(*pick).iter().any(|p| p.path == d);
                             *dir = if start { None } else { d.parent().map(Into::into) };
                             *items = None;
-                            fx.push(Effect::List(dir.clone()));
+                            fx.push(Effect::List(*pick, dir.clone()));
                             true
                         }
                         None => n == Nav::Left,
@@ -689,11 +774,23 @@ impl Core {
                     Nav::Select => match items.as_ref().and_then(|i| i.get(*sel)).cloned() {
                         Some(i) if i.folder => {
                             (*dir, *items) = (Some(i.path), None);
-                            fx.push(Effect::List(dir.clone()));
+                            fx.push(Effect::List(*pick, dir.clone()));
                             true
                         }
                         Some(i) => {
-                            fx.push(Effect::AddApk(i.path));
+                            match pick {
+                                Pick::Apk => fx.push(Effect::AddApk(i.path)),
+                                Pick::Game => {
+                                    let listed = dir.as_deref() == Some(own::PROGRAMS.as_ref());
+                                    let name = if listed { i.name } else { own::name_for(&i.path) };
+                                    self.ask(Entry::GameName(i.path), &name);
+                                }
+                                Pick::StoreApp => {
+                                    let aumid = i.path.to_string_lossy().into_owned();
+                                    self.add_app(AppEntry { id: aumid.clone(), name: i.name, kind: AppKind::Windows { aumid: aumid.clone() } });
+                                    fx.extend([Effect::SavePrefs, Effect::FetchIcon(aumid)]);
+                                }
+                            }
                             false
                         }
                         None => true,
@@ -752,6 +849,24 @@ impl Core {
                     fx.extend([Effect::SavePrefs, Effect::FetchIcon(id)]);
                     return false;
                 }
+                Entry::GameName(path) => {
+                    let name = if text.trim().is_empty() { own::name_for(path) } else { text.trim().to_string() };
+                    let id = self.add_game(path, name);
+                    fx.extend([Effect::SavePrefs, Effect::FindArt(id)]);
+                    return false;
+                }
+                Entry::RenameGame(id) => {
+                    let name = text.trim();
+                    if let Some(g) = self.prefs.games.iter_mut().find(|g| g.id() == *id)
+                        && !name.is_empty()
+                        && g.title != name
+                    {
+                        g.title = name.into();
+                        self.show_added();
+                        fx.extend([Effect::SavePrefs, Effect::FindArt(id.clone())]);
+                    }
+                    return false;
+                }
                 Entry::Rename(id) => {
                     let name = text.trim();
                     if let Some(a) = self.prefs.apps.iter_mut().find(|a| a.id == *id)
@@ -767,6 +882,33 @@ impl Core {
             Out::None => {}
         }
         true
+    }
+
+    /// Adds a program as a game, or renames it if it was added before, and moves the cursor to it.
+    fn add_game(&mut self, path: &std::path::Path, title: String) -> String {
+        let exec = Some(own::exec(path));
+        let id = match self.prefs.games.iter_mut().find(|g| g.exec == exec) {
+            Some(g) => {
+                (g.title, g.installed) = (title, true);
+                g.id()
+            }
+            None => {
+                // Never a number used before, or a new game would get a removed one's cover.
+                let mut key = crate::data::now();
+                while self.prefs.games.iter().any(|g| g.key == key.to_string()) {
+                    key += 1;
+                }
+                let g = Game { installed: true, exec, ..Game::new(Store::Other, key.to_string(), title) };
+                self.prefs.games.push(g.clone());
+                g.id()
+            }
+        };
+        self.show_added();
+        (self.tab, self.on_tabs) = (Tab::Library, false);
+        self.set_filter(Filter::Store(Store::Other));
+        self.sel = self.list.iter().position(|&i| self.games[i].id() == id).unwrap_or(0);
+        self.on_filters = self.list.is_empty();
+        id
     }
 
     /// Input from a physical keyboard, or a press on an on-screen key.
@@ -883,7 +1025,7 @@ pub fn demo_games() -> Vec<Game> {
         installed: i % 3 == 0,
         last_played: if i % 4 == 0 { 1_790_000_000 - i as u64 * 90_000 } else { 0 },
         minutes: if i % 4 == 0 { 95 * (i as u64 + 1) } else { 0 },
-        ..Game::new(Store::ALL[i % 3], format!("demo{i}"), *n)
+        ..Game::new(Store::ACCOUNTS[i % 3], format!("demo{i}"), *n)
     };
     names.iter().enumerate().map(mk).collect()
 }
@@ -932,7 +1074,7 @@ mod tests {
         press(&mut c, &[Up, Right]);
         assert_eq!((c.tab, c.on_tabs), (Tab::Library, true));
         press(&mut c, &[Down, Up, Right, Right, Right, Right, Right, Right, Right]);
-        assert_eq!(Filter::ALL[c.filter], Filter::Search);
+        assert_eq!(c.filter, Filter::Search);
         press(&mut c, &[Select]);
         assert!(c.typing());
         press(&mut c, &[Back, Back, Right, Down, Select]);
@@ -965,7 +1107,7 @@ mod tests {
         assert!(c.prefs.favourites.contains(&id) && c.modal.is_some());
         press(&mut c, &[Down, Select]);
         assert!(c.modal.is_none() && !c.list.iter().any(|&i| c.games[i].id() == id));
-        c.set_filter(Filter::ALL.iter().position(|f| *f == Filter::Hidden).unwrap());
+        c.set_filter(Filter::Hidden);
         assert_eq!(c.list.len(), 1);
     }
 
@@ -1059,17 +1201,62 @@ mod tests {
         let mut c = core();
         c.set_tab(Tab::Apps);
         assert_eq!(press(&mut c, &[Right, Select]), [Effect::PickApk]);
-        c.modal = Some(Modal::Files { dir: None, items: None, sel: 0 });
+        c.modal = Some(Modal::Files { pick: Pick::Apk, dir: None, items: None, sel: 0 });
         assert_eq!(c.nav(Select), [], "nothing to choose while reading");
         let item = |n: &str, folder| Item { name: n.into(), path: PathBuf::from("/couch-test").join(n), folder };
-        c.listed(None, vec![item("sub", true)]);
+        c.listed(Pick::Apk, None, vec![item("sub", true)]);
         let sub = Some(PathBuf::from("/couch-test/sub"));
-        assert_eq!(c.nav(Select), [Effect::List(sub.clone())]);
-        c.listed(None, vec![item("late.apk", false)]); // an answer for a folder already left
+        assert_eq!(c.nav(Select), [Effect::List(Pick::Apk, sub.clone())]);
+        c.listed(Pick::Apk, None, vec![item("late.apk", false)]); // an answer for a folder already left
         assert!(matches!(&c.modal, Some(Modal::Files { items: None, .. })));
-        c.listed(sub, vec![item("a.apk", false), item("b.apk", false)]);
+        c.listed(Pick::Apk, sub, vec![item("a.apk", false), item("b.apk", false)]);
         assert_eq!(press(&mut c, &[Down, Select]), [Effect::AddApk("/couch-test/b.apk".into())]);
         assert!(c.modal.is_none());
+    }
+
+    #[test]
+    fn adds_renames_and_removes_an_own_game() {
+        let mut c = core();
+        c.set_tab(Tab::Library);
+        assert!(!c.filters().contains(&Filter::Store(Store::Other)));
+        press(&mut c, &[Up]);
+        press(&mut c, &[Right; 12]);
+        assert_eq!((c.filter, c.list.len()), (Filter::Add, 0));
+        assert_eq!(c.nav(Select), [Effect::List(Pick::Game, None)]);
+        let file = |p: &str| vec![Item { name: "game.exe".into(), path: p.into(), folder: false }];
+        c.listed(Pick::Apk, None, file("/wrong/list.apk"));
+        c.listed(Pick::Game, None, file("/games/Tunic/game.exe"));
+        c.nav(Select);
+        assert!(matches!(&c.modal, Some(Modal::Entry { text, .. }) if text == "Tunic"));
+        let fx = c.typed(Out::Done);
+        let g = c.focused().unwrap().clone();
+        assert_eq!(fx, [Effect::SavePrefs, Effect::FindArt(g.id())]);
+        assert_eq!((g.title.as_str(), g.installed, g.exec.as_ref().unwrap().dir.as_str()), ("Tunic", true, "/games/Tunic"));
+        assert_eq!(c.nav(X), [Effect::SavePrefs, Effect::Play(g.id())]);
+
+        c.set_art(&g.id(), (Some("cover".into()), None));
+        c.check_added(&[Game { installed: false, ..g.clone() }]);
+        assert_eq!((c.focused().unwrap().installed, c.focused().unwrap().cover.as_deref()), (false, Some("cover")));
+        assert_eq!(c.nav(X), []); // opens the menu, where nothing can start it
+        assert!(!c.actions(&g.id()).iter().any(|a| matches!(a.0, GameAct::Play | GameAct::Install | GameAct::StorePage)));
+        press(&mut c, &[Down, Down, Select]);
+        c.typed(Out::Text("!".into()));
+        assert_eq!(c.typed(Out::Done), [Effect::SavePrefs, Effect::FindArt(g.id())]);
+        assert_eq!(c.focused().unwrap().title, "Tunic!");
+        let fx = press(&mut c, &[Select, Down, Down, Down, Select, Right, Select]);
+        assert_eq!(fx, [Effect::SavePrefs, Effect::ForgetArt(g.id())]);
+        assert!(c.find(&g.id()).is_none() && c.filter == Filter::All, "the filter goes with the last game");
+    }
+
+    #[test]
+    fn chooses_a_store_app() {
+        let mut c = core();
+        c.set_tab(Tab::Apps);
+        assert_eq!(c.pick(Pick::StoreApp), [Effect::List(Pick::StoreApp, None)]);
+        c.listed(Pick::StoreApp, None, vec![Item { name: "Netflix".into(), path: "Net.Flix_1!App".into(), folder: false }]);
+        let id = "Net.Flix_1!App".to_string();
+        assert_eq!(c.nav(Select), [Effect::SavePrefs, Effect::FetchIcon(id.clone())]);
+        assert_eq!(c.nav(X), [Effect::OpenApp(id)]);
     }
 
     #[test]

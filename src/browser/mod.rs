@@ -214,6 +214,7 @@ fn start(o: Opts) -> Result<()> {
         Some(Store::Epic) => epic::login_url(),
         Some(Store::Gog) => gog::login_url(),
         Some(Store::Steam) => bail!("Steam signs in with a QR code"),
+        Some(s) => bail!("{} has no sign-in", s.name()),
         None => start_url(&o),
     };
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();

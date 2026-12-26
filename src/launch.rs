@@ -90,6 +90,9 @@ fn safe(key: &str) -> Result<&str> {
 }
 
 pub fn game(g: &Game) -> Result<()> {
+    if g.store == Store::Other {
+        return g.exec.as_ref().map_or_else(|| bail!("This game has no program"), crate::own::start);
+    }
     if let Some(Exec { program, args, dir }) = &g.exec {
         return spawn(program, args, Some(dir));
     }
@@ -102,6 +105,9 @@ pub fn install(g: &Game) -> Result<()> {
 
 /// The address that asks the store's own client to run or install a game.
 fn client_url(g: &Game, install: bool) -> Result<String> {
+    if g.store == Store::Microsoft {
+        return packaged(&g.key);
+    }
     let key = safe(&g.key)?;
     Ok(match g.store {
         Store::Steam => format!("steam://{}/{key}", if install { "install" } else { "rungameid" }),
@@ -113,16 +119,40 @@ fn client_url(g: &Game, install: bool) -> Result<String> {
             format!("com.epicgames.launcher://apps/{id}?action={}&silent=true", if install { "install" } else { "launch" })
         }
         Store::Gog => format!("goggalaxy://openGameView/{key}"),
+        Store::Microsoft | Store::Other => bail!("this game has no launcher"),
     })
+}
+
+/// The address Windows opens a packaged app by.
+pub fn packaged(aumid: &str) -> Result<String> {
+    if !crate::store::microsoft::valid(aumid) {
+        bail!("this app has an unexpected id");
+    }
+    Ok(format!(r"shell:AppsFolder\{aumid}"))
+}
+
+/// Starts a Microsoft Store app.
+pub fn app(aumid: &str) -> Result<()> {
+    let _what = packaged(aumid)?;
+    #[cfg(windows)]
+    return open(&_what).context("Windows could not start this app. It may have been uninstalled.");
+    #[cfg(not(windows))]
+    bail!("This app only runs on Windows")
 }
 
 /// Opens a file or address with the program Windows has set for it.
 #[cfg(windows)]
 pub fn open(what: &str) -> Result<()> {
+    open_in(what, None)
+}
+
+#[cfg(windows)]
+pub fn open_in(what: &str, dir: Option<&str>) -> Result<()> {
     use windows::{Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}, core::{HSTRING, w}};
-    let what = HSTRING::from(what);
-    // SAFETY: both strings are valid and null-terminated for the length of the call.
-    let r = unsafe { ShellExecuteW(None, w!("open"), &what, None, None, SW_SHOWNORMAL) };
+    let (what, dir) = (HSTRING::from(what), dir.map(HSTRING::from));
+    let dir = dir.as_ref().map_or(windows::core::PCWSTR::null(), |d| windows::core::PCWSTR(d.as_ptr()));
+    // SAFETY: the strings are valid and null-terminated for the length of the call.
+    let r = unsafe { ShellExecuteW(None, w!("open"), &what, None, dir, SW_SHOWNORMAL) };
     if r.0 as usize <= 32 {
         bail!("nothing could open it");
     }
@@ -136,6 +166,7 @@ fn start(g: &Game, install: bool) -> Result<()> {
             Store::Steam => "Steam",
             Store::Epic => "The Epic Games Launcher",
             Store::Gog => "GOG Galaxy",
+            Store::Microsoft | Store::Other => "This game",
         });
     }
     Ok(())
@@ -154,6 +185,9 @@ pub fn flatpak(id: &str) -> bool {
 
 #[cfg(not(windows))]
 fn start(g: &Game, install: bool) -> Result<()> {
+    if matches!(g.store, Store::Microsoft | Store::Other) {
+        bail!("This game only runs on Windows");
+    }
     let run = |bin: &str, pak: &str, url: String| {
         if on_path(bin) {
             Some(spawn(bin, &[url], None))
@@ -335,5 +369,8 @@ mod tests {
         let e = Game { catalog: Some("ns:item".into()), ..Game::new(Store::Epic, "App", "E") };
         assert_eq!(client_url(&e, false).unwrap(), "com.epicgames.launcher://apps/ns%3Aitem%3AApp?action=launch&silent=true");
         assert!(client_url(&Game::new(Store::Steam, "1 -applaunch 2", "x"), false).is_err());
+        let m = Game::new(Store::Microsoft, "Ms.Calc_8wek!App", "C");
+        assert_eq!(client_url(&m, false).unwrap(), r"shell:AppsFolder\Ms.Calc_8wek!App");
+        assert!(client_url(&Game::new(Store::Microsoft, r"..\..\x.exe", "x"), false).is_err());
     }
 }

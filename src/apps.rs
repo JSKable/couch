@@ -1,7 +1,7 @@
 //! Web apps and Android apps: icons, finding and reading APK files, and the program
 //! that runs Android apps (Waydroid on Linux, BlueStacks on Windows).
 
-use crate::{data::{self, AppEntry, AppKind}, store::HTTP};
+use crate::{core::Pick, data::{self, AppEntry, AppKind}, own, store::HTTP};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -15,7 +15,7 @@ pub fn icon_file(id: &str) -> PathBuf {
 }
 
 /// Keeps a picture as the app's icon, no larger than needed.
-fn save_icon(id: &str, img: image::DynamicImage) -> Option<()> {
+pub fn save_icon(id: &str, img: image::DynamicImage) -> Option<()> {
     let img = if img.width().max(img.height()) > 256 { img.resize(256, 256, image::imageops::FilterType::CatmullRom) } else { img };
     let path = icon_file(id);
     std::fs::create_dir_all(path.parent()?).ok()?;
@@ -98,7 +98,7 @@ pub fn fetch_web_icon(id: &str, page: &str) -> bool {
     best.and_then(|b| save_icon(id, b)).is_some()
 }
 
-// ---- Choosing an APK file ----
+// ---- Choosing a file ----
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -107,9 +107,13 @@ pub struct Item {
     pub folder: bool,
 }
 
-/// Where to start looking: Downloads, the home folder and any drives.
-pub fn places() -> Vec<Item> {
+/// Where to start looking: Downloads, the home folder and any drives. For games, also the programs
+/// that are already installed.
+pub fn places(pick: Pick) -> Vec<Item> {
     let mut v = vec![];
+    if pick == Pick::Game {
+        v.push(Item { name: "Installed programs".into(), path: own::PROGRAMS.into(), folder: true });
+    }
     let mut add = |name: String, path: PathBuf| {
         if path.is_dir() && !v.iter().any(|i: &Item| i.path == path) {
             v.push(Item { name, path, folder: true });
@@ -117,6 +121,9 @@ pub fn places() -> Vec<Item> {
     };
     if let Some(d) = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))) {
         add("Downloads".into(), d);
+    }
+    if pick == Pick::Game && let Some(d) = dirs::desktop_dir() {
+        add("Desktop".into(), d);
     }
     if let Some(d) = dirs::home_dir() {
         add("Home folder".into(), d);
@@ -143,8 +150,17 @@ fn folders(p: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
-/// Folders and APK files in a folder.
-pub fn list(dir: &Path) -> Vec<Item> {
+/// What a file list shows: the places to start from, or the folders and fitting files in a folder.
+pub fn list(pick: Pick, dir: Option<&Path>) -> Vec<Item> {
+    let dir = match dir {
+        _ if pick == Pick::StoreApp => {
+            let apps = crate::store::microsoft::apps();
+            return apps.into_iter().map(|a| Item { name: a.name, path: a.aumid.into(), folder: false }).collect();
+        }
+        None => return places(pick),
+        Some(d) if d == Path::new(own::PROGRAMS) => return own::programs(),
+        Some(d) => d,
+    };
     let mut v: Vec<Item> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -152,8 +168,11 @@ pub fn list(dir: &Path) -> Vec<Item> {
         .filter_map(|e| {
             let (name, path) = (e.file_name().to_string_lossy().into_owned(), e.path());
             let folder = path.is_dir();
-            let apk = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk"));
-            (!name.starts_with('.') && !name.starts_with('$') && (folder || apk)).then_some(Item { name, path, folder })
+            let fits = || match pick {
+                Pick::Game => own::startable(&path),
+                _ => path.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk")),
+            };
+            (!name.starts_with('.') && !name.starts_with('$') && (folder || fits())).then_some(Item { name, path, folder })
         })
         .collect();
     // Files first: they are what the user came for.
@@ -361,10 +380,10 @@ mod tests {
         for f in ["b.APK", "a.apk", "notes.txt", ".hidden.apk"] {
             std::fs::write(d.join(f), "").unwrap();
         }
-        let names: Vec<_> = list(&d).into_iter().map(|i| i.name).collect();
+        let names: Vec<_> = list(Pick::Apk, Some(&d)).into_iter().map(|i| i.name).collect();
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(names, ["a.apk", "b.APK", "Sub"]);
-        assert!(list(Path::new("/no/such/folder")).is_empty());
+        assert!(list(Pick::Apk, Some(Path::new("/no/such/folder"))).is_empty());
     }
 
     /// `COUCH_TEST_APK=file.apk cargo test -- --ignored apk`

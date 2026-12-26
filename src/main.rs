@@ -8,6 +8,7 @@ mod data;
 mod input;
 mod launch;
 mod osk;
+mod own;
 mod store;
 mod ui;
 
