@@ -1,7 +1,7 @@
 # Couch
 
-A fullscreen game launcher for the TV, written in Rust with [gpui](https://gpui.rs). It puts your Steam, Epic Games and
-GOG libraries in one place, adds your own web and Android apps, includes a web browser, and works from the sofa with a controller or an ordinary TV remote.
+A fullscreen game launcher for the TV, written in Rust with [gpui](https://gpui.rs). It puts your Steam, Epic Games,
+GOG and Microsoft Store games in one place, along with games that have no launcher, adds your own web and Android apps, includes a web browser, and works from the sofa with a controller or an ordinary TV remote.
 
 Runs on Windows 10/11 and Linux (X11 and Wayland).
 
