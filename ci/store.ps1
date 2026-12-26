@@ -45,7 +45,7 @@ Package TestGame 'Packaged Test Game' Firebrick $true
 Package TestApp 'AAA Test App' SeaGreen $false
 $loose = "$work\Loose Game"; New-Item -ItemType Directory -Force $loose | Out-Null
 Program "$loose\loose.exe"
-$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\AAA Loose Game.lnk")
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\000 Loose Game.lnk")
 $link.TargetPath = "$loose\loose.exe"; $link.WorkingDirectory = $loose; $link.Save()
 
 cargo test --release live_packages -- --ignored --nocapture

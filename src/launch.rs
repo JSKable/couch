@@ -140,7 +140,8 @@ pub fn app(aumid: &str) -> Result<()> {
     bail!("This app only runs on Windows")
 }
 
-/// Opens a file or address with the program Windows has set for it.
+/// Opens a file or address with the program Windows has set for it. Never call this on the window's
+/// thread: Windows handles that thread's messages meanwhile, which crashes Couch.
 #[cfg(windows)]
 pub fn open(what: &str) -> Result<()> {
     open_in(what, None)
@@ -148,15 +149,38 @@ pub fn open(what: &str) -> Result<()> {
 
 #[cfg(windows)]
 pub fn open_in(what: &str, dir: Option<&str>) -> Result<()> {
-    use windows::{Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}, core::{HSTRING, w}};
+    use windows::{
+        Win32::{
+            System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+            UI::{
+                Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        },
+        core::{HSTRING, PCWSTR, w},
+    };
     let (what, dir) = (HSTRING::from(what), dir.map(HSTRING::from));
-    let dir = dir.as_ref().map_or(windows::core::PCWSTR::null(), |d| windows::core::PCWSTR(d.as_ptr()));
-    // SAFETY: the strings are valid and null-terminated for the length of the call.
-    let r = unsafe { ShellExecuteW(None, w!("open"), &what, None, dir, SW_SHOWNORMAL) };
-    if r.0 as usize <= 32 {
-        bail!("nothing could open it");
-    }
-    Ok(())
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The thread may end right after this, so Windows must be done with it by then.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(what.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings are valid and null-terminated for the length of the call, and COM is closed
+    // only if it was opened here.
+    let r = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = ShellExecuteExW(&mut info);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        r
+    };
+    r.context("nothing could open it")
 }
 
 #[cfg(windows)]

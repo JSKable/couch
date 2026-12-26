@@ -43,6 +43,8 @@ pub enum Msg {
     Installing(String, Result<u64, String>),
     /// Where a Steam download stands now.
     Download(String, u64, Result<data::Download, String>, bool),
+    /// A game, app or store client did not start, and why.
+    NotStarted(String),
     /// A renewed sign-in from work done outside a sync.
     Renewed(Store, data::Token),
 }
@@ -392,6 +394,10 @@ impl Ui {
                     Err(e) => self.toast(e, true, cx),
                 }
             }
+            Msg::NotStarted(e) => {
+                self.busy_until = None;
+                self.toast(e, true, cx);
+            }
             Msg::Renewed(s, t) => {
                 if self.tokens.contains_key(&s) {
                     self.set_token(s, Some(t));
@@ -408,10 +414,7 @@ impl Ui {
                     }
                     Err(e) => {
                         log::warn!("Steam would not download {} in the background: {e}", g.key);
-                        match launch::install(&g) {
-                            Ok(()) => self.toast(format!("Opening Steam to install {}…", g.title), false, cx),
-                            Err(e) => self.toast(e.to_string(), true, cx),
-                        }
+                        self.start(format!("Opening Steam to install {}…", g.title), false, move || launch::install(&g), cx);
                     }
                 }
             }
@@ -532,13 +535,7 @@ impl Ui {
             }
             Effect::Play(id) => {
                 let Some(g) = self.core.find(&id).cloned() else { return };
-                match launch::game(&g) {
-                    Ok(()) => {
-                        self.busy_until = Some(Instant::now() + Duration::from_secs(3));
-                        self.toast(format!("Starting {}…", g.title), false, cx);
-                    }
-                    Err(e) => self.toast(e.to_string(), true, cx),
-                }
+                self.start(format!("Starting {}…", g.title), true, move || launch::game(&g), cx);
             }
             Effect::Install(id) if self.core.find(&id).is_some_and(|g| g.store == Store::Steam) && self.tokens.contains_key(&Store::Steam) => {
                 let Some(g) = self.core.find(&id).cloned() else { return };
@@ -564,10 +561,7 @@ impl Ui {
             }
             Effect::Install(id) => {
                 let Some(g) = self.core.find(&id).cloned() else { return };
-                match launch::install(&g) {
-                    Ok(()) => self.toast(format!("Opening {} to install {}…", g.store.name(), g.title), false, cx),
-                    Err(e) => self.toast(e.to_string(), true, cx),
-                }
+                self.start(format!("Opening {} to install {}…", g.store.name(), g.title), false, move || launch::install(&g), cx);
             }
             Effect::Browse(url) => self.browser(Opts { url: Some(url), ..Opts::default() }),
             Effect::OpenApp(id) => self.open_app(&id, cx),
@@ -720,17 +714,26 @@ impl Ui {
         });
     }
 
+    /// Starts something on its own thread. Windows handles window messages while it opens a program,
+    /// which must not happen in the middle of Couch's own work, and it can wait for a permission prompt.
+    fn start(&mut self, text: String, busy: bool, run: impl FnOnce() -> anyhow::Result<()> + Send + 'static, cx: &mut Context<Self>) {
+        if busy {
+            self.busy_until = Some(Instant::now() + Duration::from_secs(3));
+        }
+        self.toast(text, false, cx);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run() {
+                let _ = tx.unbounded_send(Msg::NotStarted(e.to_string()));
+            }
+        });
+    }
+
     fn open_app(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(a) = self.core.find_app(id).cloned() else { return };
         match a.kind {
             AppKind::Web { url, controls, tv } => self.browser(Opts { url: Some(url), app: Some(a.name), controls, tv, sign_in: None }),
-            AppKind::Windows { aumid } => match launch::app(&aumid) {
-                Ok(()) => {
-                    self.busy_until = Some(Instant::now() + Duration::from_secs(3));
-                    self.toast(format!("Starting {}…", a.name), false, cx);
-                }
-                Err(e) => self.toast(e.to_string(), true, cx),
-            },
+            AppKind::Windows { aumid } => self.start(format!("Starting {}…", a.name), true, move || launch::app(&aumid), cx),
             AppKind::Android { package } => {
                 if self.working.is_some() {
                     return;
