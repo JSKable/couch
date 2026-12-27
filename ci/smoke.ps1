@@ -1,6 +1,8 @@
 # Opens the real program on a Windows desktop, drives it with remote-style keys, and
 # saves screenshots to shots/. Fails if a window dies or the page misses the input.
 . $PSScriptRoot\ui.ps1
+# This computer has Visual C++'s runtime library, but a fresh Windows does not: couch.exe must not need it.
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)) -match '(?i)(vcruntime|msvcp)\d+(_\d)?\.dll') { throw "couch.exe needs $($Matches[0])" }
 $env:COUCH_DATA = "$root\shots\data"
 
 $p = Open launcher @('--demo')

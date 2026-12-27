@@ -1,0 +1,3 @@
+# A fresh Windows does not have Visual C++'s runtime library, so couch.exe contains it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
