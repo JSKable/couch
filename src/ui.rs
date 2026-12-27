@@ -95,7 +95,7 @@ pub struct Ui {
     android_open: bool,
     autostart: bool,
     toast: Option<(String, bool, Instant)>,
-    /// What is starting (its name, and its id if it is a game), and until when this fills the screen.
+    /// What is starting (its name, and the id of the game or app), and until when this fills the screen.
     starting: Option<(String, Option<String>, Instant)>,
     /// When OK went down on an item that has options, which tells a press from a hold.
     ok_down: Option<Instant>,
@@ -859,7 +859,7 @@ impl Ui {
         match a.kind {
             AppKind::Web { url, controls, tv } => self.browser(Opts { url: Some(url), app: Some(a.name), controls, tv, sign_in: None }),
             AppKind::Windows { aumid } => {
-                self.starting(&a.name, None, cx);
+                self.starting(&a.name, Some(a.id), cx);
                 self.start(move || launch::app(&aumid));
             }
             AppKind::Android { package } => {
@@ -1791,7 +1791,8 @@ impl Ui {
     fn starting_screen(&mut self, s: S, dt: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let (name, id, _) = self.starting.clone()?;
         let f = self.ease("starting", 1., dt, window, cx);
-        let game = id.and_then(|id| self.core.find(&id).cloned());
+        let game = id.as_ref().and_then(|id| self.core.find(id).cloned());
+        let app = id.filter(|id| self.core.find_app(id).is_some()).map(|id| self.app_picture(s, &id, &name, 200., cx));
         let hero = game.as_ref().and_then(|g| self.art(g, true, cx));
         let cover = game.as_ref().map(|g| self.cover(s, g, (280., 420.), cx));
         let base = Hsla::from(rgb(BG));
@@ -1800,7 +1801,7 @@ impl Ui {
                 .children(hero.map(|i| div().absolute().inset_0().opacity(0.35).child(img_el(i).size_full().object_fit(ObjectFit::Cover))))
                 .child(
                     div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(s.p(22.))
-                        .children(cover)
+                        .children(cover).children(app)
                         .child(div().mt(s.p(16.)).max_w(s.p(1400.)).text_size(s.p(52.)).text_center().font_weight(FontWeight::BOLD).child(name))
                         .child(div().text_size(s.p(28.)).text_color(rgb(DIM)).child("Starting…")),
                 ),
