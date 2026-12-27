@@ -74,17 +74,25 @@ pub enum Setting {
     /// Whether Netflix and the like can play.
     Video,
     Autostart,
+    /// Whether the Xbox button brings Couch to the front.
+    Guide,
+    /// Whether Windows opens Game Bar on the Xbox button.
+    #[cfg(windows)]
+    GameBar,
     Power,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 7] = [
+    pub const ALL: &[Setting] = &[
         Setting::Account(Store::Steam),
         Setting::Account(Store::Epic),
         Setting::Account(Store::Gog),
         Setting::Refresh,
         Setting::Video,
         Setting::Autostart,
+        Setting::Guide,
+        #[cfg(windows)]
+        Setting::GameBar,
         Setting::Power,
     ];
 }
@@ -228,6 +236,8 @@ pub enum Effect {
     Refresh,
     SavePrefs,
     ToggleAutostart,
+    #[cfg(windows)]
+    ToggleGameBar,
     Power(Power),
     Quit,
 }
@@ -819,6 +829,12 @@ impl Core {
                 Setting::Refresh => return vec![Effect::Refresh],
                 Setting::Video => return vec![Effect::AboutVideo],
                 Setting::Autostart => return vec![Effect::ToggleAutostart],
+                Setting::Guide => {
+                    self.prefs.guide = !self.prefs.guide;
+                    return vec![Effect::SavePrefs];
+                }
+                #[cfg(windows)]
+                Setting::GameBar => return vec![Effect::ToggleGameBar],
                 Setting::Power => self.modal = Some(Modal::Power { sel: 0 }),
             },
             _ => {}
@@ -1341,6 +1357,12 @@ mod tests {
         press(&mut c, &[Back, Up, Right, Down]);
         assert_eq!(c.tab, Tab::Settings);
         assert_eq!(press(&mut c, &[Down, Select]), [Effect::SignIn(Store::Epic)]);
+        while Setting::ALL[c.setting] != Setting::Guide {
+            press(&mut c, &[Down]);
+        }
+        assert!(c.prefs.guide, "on unless turned off");
+        assert_eq!(press(&mut c, &[Select]), [Effect::SavePrefs]);
+        assert!(!c.prefs.guide);
         press(&mut c, &[Back, Back]);
         assert!(matches!(c.modal, Some(Modal::Power { .. })));
     }

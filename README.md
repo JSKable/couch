@@ -27,9 +27,18 @@ The games shown are made up (`couch --demo`). The web page is [Blender Studio](h
 | Search | Y | `/`, or Search in Library |
 | Switch tab | LB / RB | Up to the tabs, then left/right (or Page Up/Down) |
 | Power menu | Back twice, or Start on the tabs | Back twice, or Menu / F10 on the tabs |
+| Back to Couch from a game | Xbox button | |
 
 Everything can be reached with just arrows, OK and Back. The remote must reach the computer as a keyboard, as USB and
 Bluetooth remotes do. HDMI-CEC needs an adapter or driver that does this.
+
+The Xbox button brings Couch to the front while a game or another program is in front. The game keeps running. An Android app
+on Linux is closed. You can turn this off in Settings. Other programs use the same button:
+
+- **Xbox Game Bar** (Windows) opens on it too. Turn that off under Settings in Couch, or in Windows' own Game Bar settings.
+- **Steam** may take it: turn off "Guide button focuses Steam" in Steam, under Settings > Controller.
+- **Linux**: this works on KDE and on X11. On other Wayland desktops, such as GNOME, a program may not bring itself to the
+  front, so there the desktop may only point Couch out.
 
 In the browser:
 

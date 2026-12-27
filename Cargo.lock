@@ -1167,6 +1167,7 @@ dependencies = [
  "libc",
  "log",
  "qrcode",
+ "rusty-xinput",
  "serde",
  "serde_json",
  "tao",

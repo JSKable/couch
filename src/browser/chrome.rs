@@ -242,11 +242,13 @@ pub fn run(o: &Opts, url: &str) -> Result<()> {
     let (chrome, tx) = Chrome::start(o, url)?;
     std::thread::spawn(move || {
         let mut pad = Pad::new();
+        let guide = data::load::<data::Prefs>("prefs.json").guide;
         loop {
             // Both uses of the stick are reported; the page's control mode decides.
-            let f = pad.poll(false);
+            let mut f = pad.poll(false);
+            f.guide &= guide;
             let moving = curve(f.left) != (0., 0.) || curve(f.right) != (0., 0.);
-            if (moving || f.start_held || !f.nav.is_empty()) && tx.send(In::Pad(f)).is_err() {
+            if (moving || f.start_held || f.guide || !f.nav.is_empty()) && tx.send(In::Pad(f)).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(8));
@@ -525,6 +527,11 @@ impl App {
     fn pad(&mut self, f: PadFrame) -> bool {
         let Some(p) = self.pages.last() else { return false };
         if !p.focused {
+            if f.guide {
+                let pid = self.chrome.child.id();
+                self.page("Page.bringToFront", json!({}));
+                std::thread::spawn(move || launch::raise(pid));
+            }
             return false;
         }
         if p.dialog {

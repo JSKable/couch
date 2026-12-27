@@ -118,6 +118,8 @@ pub struct Pad {
     repeat: Repeat,
     /// When Start went down, until its long press has been reported.
     start: Option<Instant>,
+    #[cfg(windows)]
+    guide: Guide,
 }
 
 #[derive(Default, Debug)]
@@ -129,6 +131,46 @@ pub struct PadFrame {
     pub start_held: bool,
     /// A was let go.
     pub select_up: bool,
+    /// The Xbox button was pressed.
+    pub guide: bool,
+}
+
+/// The Xbox button on Windows. Only a call that Microsoft does not document reports it, and gilrs does not make that call.
+#[cfg(windows)]
+struct Guide {
+    xinput: Option<rusty_xinput::XInputHandle>,
+    down: [bool; 4],
+    /// Asking about a controller that is not there is slow, so that happens rarely.
+    next: [Instant; 4],
+}
+
+#[cfg(windows)]
+impl Guide {
+    fn new() -> Self {
+        let xinput = rusty_xinput::XInputHandle::load_default().inspect_err(|e| log::warn!("no Xbox button: {e:?}")).ok();
+        Guide { xinput, down: [false; 4], next: [Instant::now(); 4] }
+    }
+
+    /// Whether the button has just gone down on any controller.
+    fn pressed(&mut self) -> bool {
+        let (Some(x), now) = (&self.xinput, Instant::now()) else { return false };
+        let mut new = false;
+        for i in 0..4 {
+            if now < self.next[i] {
+                continue;
+            }
+            let down = match x.get_state_ex(i as u32) {
+                Ok(s) => s.guide_button(),
+                Err(_) => {
+                    self.next[i] = now + Duration::from_secs(2);
+                    false
+                }
+            };
+            new |= down && !self.down[i];
+            self.down[i] = down;
+        }
+        new
+    }
 }
 
 const START_HOLD: Duration = Duration::from_millis(1000);
@@ -138,7 +180,7 @@ impl Pad {
         let gilrs = Gilrs::new()
             .inspect_err(|e| log::warn!("controllers unavailable: {e}"))
             .ok();
-        Pad { gilrs, dpad: vec![], stick: None, repeat: Repeat::default(), start: None }
+        Pad { gilrs, dpad: vec![], stick: None, repeat: Repeat::default(), start: None, #[cfg(windows)] guide: Guide::new() }
     }
 
     pub fn connected(&self) -> Option<String> {
@@ -149,6 +191,10 @@ impl Pad {
     /// `stick_navigates` is off where the left stick moves a pointer.
     pub fn poll(&mut self, stick_navigates: bool) -> PadFrame {
         let mut f = PadFrame::default();
+        #[cfg(windows)]
+        if self.guide.pressed() {
+            f.guide = true;
+        }
         let Some(g) = self.gilrs.as_mut() else { return f };
         while let Some(ev) = g.next_event() {
             match ev.event {
@@ -157,6 +203,7 @@ impl Pad {
                     f.nav.push(Nav::Menu);
                 }
                 EventType::ButtonReleased(Button::Start, _) => self.start = None,
+                EventType::ButtonPressed(Button::Mode, _) => f.guide = true,
                 EventType::ButtonPressed(b, _) => match button_to_nav(b) {
                     Some(n @ (Nav::Up | Nav::Down | Nav::Left | Nav::Right)) => self.dpad.push(n),
                     Some(n) => f.nav.push(n),

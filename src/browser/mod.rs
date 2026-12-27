@@ -292,10 +292,12 @@ fn start(o: Opts) -> Result<()> {
     let p = proxy.clone();
     std::thread::spawn(move || {
         let mut pad = Pad::new();
+        let guide = data::load::<data::Prefs>("prefs.json").guide;
         loop {
-            let f = pad.poll(false);
+            let mut f = pad.poll(false);
+            f.guide &= guide;
             let moving = curve(f.left) != (0., 0.) || curve(f.right) != (0., 0.);
-            if (moving || f.start_held || !f.nav.is_empty()) && p.send_event(Ev::Pad(f)).is_err() {
+            if (moving || f.start_held || f.guide || !f.nav.is_empty()) && p.send_event(Ev::Pad(f)).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(8));
@@ -323,6 +325,12 @@ fn start(o: Opts) -> Result<()> {
         }
         // These must live as long as the views.
         let _ = (&window, &context, &bar_context);
+        if matches!(&event, Event::UserEvent(Ev::Pad(f)) if f.guide) && !app.sys.in_front() {
+            window.set_minimized(false);
+            window.set_focus();
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(|| crate::launch::raise(std::process::id()));
+        }
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested | WindowEvent::Destroyed, .. } => *flow = ControlFlow::Exit,
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.layout(),

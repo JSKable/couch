@@ -204,6 +204,8 @@ pub struct Prefs {
     /// When Couch last started a game, by game id.
     pub played: HashMap<String, u64>,
     pub sort: Sort,
+    /// The Xbox button brings Couch to the front.
+    pub guide: bool,
 }
 
 impl Default for Prefs {
@@ -215,6 +217,7 @@ impl Default for Prefs {
             played: Default::default(),
             games: Default::default(),
             sort: Default::default(),
+            guide: true,
             apps: vec![AppEntry {
                 id: "youtube-tv".into(),
                 name: "YouTube".into(),

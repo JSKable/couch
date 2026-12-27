@@ -59,6 +59,8 @@ pub enum Msg {
     Download(String, u64, Result<data::Download, String>, bool),
     /// A game, app or store client did not start, and why.
     NotStarted(String),
+    /// The Xbox button was pressed.
+    Guide,
     /// A renewed sign-in from work done outside a sync.
     Renewed(Store, data::Token),
 }
@@ -183,6 +185,9 @@ impl Ui {
                 let f = pad.poll(true);
                 if f.start_held {
                     let _ = pad_tx.unbounded_send(Msg::StartHeld);
+                }
+                if f.guide {
+                    let _ = pad_tx.unbounded_send(Msg::Guide);
                 }
                 if f.select_up {
                     let _ = pad_tx.unbounded_send(Msg::SelectUp);
@@ -317,6 +322,16 @@ impl Ui {
         data::save_tokens(&self.tokens);
     }
 
+    /// Brings Couch back in front of a game or app. Android is closed, as nothing else gets it out of the way.
+    fn come_forward(&mut self, window: &mut Window) {
+        if std::mem::take(&mut self.android_open) {
+            std::thread::spawn(apps::stop);
+        }
+        window.activate_window();
+        #[cfg(target_os = "linux")]
+        std::thread::spawn(|| launch::raise(std::process::id()));
+    }
+
     fn message(&mut self, m: Msg, window: &mut Window, cx: &mut Context<Self>) {
         match m {
             Msg::Nav(n) => {
@@ -332,7 +347,14 @@ impl Ui {
             Msg::PadName(p) => {
                 if let Some(n) = &p {
                     self.pad_hints = true;
-                    self.toast(format!("{n} connected"), false, cx);
+                    #[allow(unused_mut)]
+                    let mut text = format!("{n} connected");
+                    // Said now, because Game Bar covers Couch once the button is pressed.
+                    #[cfg(windows)]
+                    if self.core.prefs.guide && launch::game_bar() {
+                        text += ". Its Xbox button also opens Game Bar, which you can turn off in Settings.";
+                    }
+                    self.toast(text, false, cx);
                 } else if self.pad.is_some() {
                     self.pad_hints = false;
                     self.toast("Controller disconnected", false, cx);
@@ -398,9 +420,13 @@ impl Ui {
             Msg::Browser(FromBrowser::Error(_)) => {}
             Msg::StartHeld => {
                 if self.android_open && !window.is_window_active() {
-                    self.android_open = false;
-                    std::thread::spawn(apps::stop);
-                    window.activate_window();
+                    self.come_forward(window);
+                }
+            }
+            Msg::Guide => {
+                // The browser is a program of its own and brings itself to the front.
+                if self.core.prefs.guide && !self.browser_open && !window.is_window_active() {
+                    self.come_forward(window);
                 }
             }
             Msg::Icon(id) => {
@@ -783,6 +809,12 @@ impl Ui {
                 Ok(()) => self.autostart = !self.autostart,
                 Err(e) => self.toast(format!("Could not change this: {e}"), true, cx),
             },
+            #[cfg(windows)]
+            Effect::ToggleGameBar => {
+                if let Err(e) = launch::set_game_bar(!launch::game_bar()) {
+                    self.toast(format!("Could not change this: {e}"), true, cx);
+                }
+            }
             Effect::Power(p) => {
                 if let Err(e) = launch::power(p) {
                     self.toast(e.to_string(), true, cx);
@@ -1442,7 +1474,7 @@ impl Ui {
     }
 
     fn settings(&mut self, s: S, cx: &mut Context<Self>) -> Div {
-        let mut list = div().absolute().left(s.p(90.)).top(s.p(142.)).w(s.p(1100.)).flex().flex_col().gap(s.p(12.));
+        let mut list = div().absolute().left(s.p(90.)).top(s.p(142.)).w(s.p(1100.)).flex().flex_col().gap(s.p(10.));
         let heading = |t: &'static str| div().mt(s.p(10.)).text_size(s.p(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child(t);
         for (i, item) in Setting::ALL.iter().enumerate() {
             let (title, value) = match item {
@@ -1459,6 +1491,9 @@ impl Ui {
                     crate::browser::protected_video().map_or("Needs Google Chrome".into(), |b| format!("Ready, using {b}")),
                 ),
                 Setting::Autostart => ("Open Couch when I sign in to this computer".into(), String::new()),
+                Setting::Guide => ("Xbox button brings Couch to the front".into(), String::new()),
+                #[cfg(windows)]
+                Setting::GameBar => ("Xbox button opens Windows Game Bar".into(), String::new()),
                 Setting::Power => ("Power".into(), "Sleep, restart, shut down or exit".into()),
             };
             let pic = match item {
@@ -1467,7 +1502,17 @@ impl Ui {
                 Setting::Refresh => "restart",
                 Setting::Video => "shield",
                 Setting::Autostart => "tv",
+                Setting::Guide => "pad",
+                #[cfg(windows)]
+                Setting::GameBar => "pad",
                 Setting::Power => "power",
+            };
+            let on = match item {
+                Setting::Autostart => Some(self.autostart),
+                Setting::Guide => Some(self.core.prefs.guide),
+                #[cfg(windows)]
+                Setting::GameBar => Some(launch::game_bar()),
+                _ => None,
             };
             let lit = self.lit(&format!("set{i}"));
             if i == 0 {
@@ -1476,11 +1521,11 @@ impl Ui {
                 list = list.child(heading("Couch"));
             }
             list = list.child(
-                card(s, lit).h(s.p(86.)).px(s.p(30.)).flex().items_center().gap(s.p(24.))
+                card(s, lit).h(s.p(72.)).px(s.p(30.)).flex().items_center().gap(s.p(24.))
                     .child(icon(s, pic, 32., rgb(ACCENT)))
                     .child(div().flex_1().text_size(s.p(29.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .map(|d| if *item == Setting::Autostart {
-                        d.child(switch(s, self.autostart))
+                    .map(|d| if let Some(on) = on {
+                        d.child(switch(s, on))
                     } else {
                         d.child(div().text_size(s.p(25.)).text_color(rgb(DIM)).child(value))
                     })
@@ -1492,7 +1537,7 @@ impl Ui {
         }
         let pad = self.pad.clone().unwrap_or("No controller connected".into());
         let keys: &[(&str, &str)] = if self.pad_hints {
-            &[("A", "Select"), ("B", "Back"), ("X", "Play now, or options"), ("Y", "Search"), ("LB RB", "Switch tab"), ("Start", "Options, or power")]
+            &[("A", "Select"), ("B", "Back"), ("X", "Play now, or options"), ("Y", "Search"), ("LB RB", "Switch tab"), ("Start", "Options, or power"), ("Xbox", "Back to Couch from a game")]
         } else {
             &[("OK", "Select"), ("Hold OK", "Options of an app or site"), ("Back", "Go back, twice for power"), ("Menu", "Options, or power"), ("/", "Search")]
         };

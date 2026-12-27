@@ -295,6 +295,72 @@ pub fn power(p: Power) -> Result<()> {
 }
 
 #[cfg(windows)]
+const GAME_BAR: &str = r"Software\Microsoft\GameBar";
+
+/// Whether Windows opens Game Bar on the Xbox button, which it does unless told not to.
+#[cfg(windows)]
+pub fn game_bar() -> bool {
+    windows_registry::CURRENT_USER.open(GAME_BAR).and_then(|k| k.get_u32("UseNexusForGameBarEnabled")).map_or(true, |v| v != 0)
+}
+
+/// The same switch as "Allow your controller to open Game Bar" in Windows' settings.
+#[cfg(windows)]
+pub fn set_game_bar(on: bool) -> Result<()> {
+    Ok(windows_registry::CURRENT_USER.create(GAME_BAR)?.set_u32("UseNexusForGameBarEnabled", on as u32)?)
+}
+
+/// Brings a program's window to the front where KDE's window manager runs. On Wayland a program may not do that for its own
+/// window, but KWin takes scripts that may.
+#[cfg(target_os = "linux")]
+pub fn raise(pid: u32) {
+    if let Err(e) = kwin_raise(pid) {
+        log::debug!("KWin did not help: {e:#}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_raise(pid: u32) -> Result<()> {
+    use gtk::{gio, glib::{Variant, VariantTy, variant::ToVariant}};
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    let call = |path: &str, interface: &str, method: &str, args: Option<&Variant>, reply: Option<&VariantTy>| {
+        bus.call_sync(Some("org.kde.KWin"), path, interface, method, args, reply, gio::DBusCallFlags::NO_AUTO_START, 3000, gio::Cancellable::NONE)
+    };
+    // Only this user can write here, so nobody else can change the script before KWin reads it.
+    let file = dirs::runtime_dir().context("no runtime folder")?.join(format!("couch-raise-{pid}.js"));
+    std::fs::write(&file, raise_script(pid))?;
+    let name = format!("couch-raise-{pid}");
+    let scripting = |method: &str, args: Variant, reply: &str| {
+        call("/Scripting", "org.kde.kwin.Scripting", method, Some(&args), Some(VariantTy::new(reply).unwrap()))
+    };
+    let done = (|| {
+        let id = scripting("loadScript", (file.to_string_lossy().as_ref(), name.as_str()).to_variant(), "(i)")?;
+        let id: i32 = id.child_get(0);
+        // KWin 6 and KWin 5 put the script in different places.
+        call(&format!("/Scripting/Script{id}"), "org.kde.kwin.Script", "run", None, None)
+            .or_else(|_| call(&format!("/{id}"), "org.kde.kwin.Script", "run", None, None))?;
+        anyhow::Ok(())
+    })();
+    let _ = scripting("unloadScript", (name.as_str(),).to_variant(), "(b)");
+    let _ = std::fs::remove_file(file);
+    done
+}
+
+/// KWin 6 has `windowList` and `activeWindow`; KWin 5 calls them `clientList` and `activeClient`.
+#[cfg(target_os = "linux")]
+fn raise_script(pid: u32) -> String {
+    format!(
+        "var all = workspace.windowList ? workspace.windowList() : workspace.clientList();\n\
+         for (var i = 0; i < all.length; i++) {{\n\
+           var w = all[i];\n\
+           if (w.pid !== {pid} || !w.normalWindow) continue;\n\
+           w.minimized = false;\n\
+           if (workspace.windowList) workspace.activeWindow = w; else workspace.activeClient = w;\n\
+           break;\n\
+         }}\n"
+    )
+}
+
+#[cfg(windows)]
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(not(windows))]
