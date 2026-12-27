@@ -75,15 +75,19 @@ pub fn stick_dir(x: f32, y: f32, held: Option<Nav>) -> Option<Nav> {
     })
 }
 
-/// Repeats a held direction: a pause first, then a steady rate.
+/// Repeats a held direction: a pause first, then a steady rate that speeds up for long lists.
 #[derive(Default)]
 pub struct Repeat {
-    held: Option<(Nav, Instant)>,
+    /// The direction, when it repeats next, and how often it has.
+    held: Option<(Nav, Instant, u32)>,
 }
 
 impl Repeat {
     pub const DELAY: Duration = Duration::from_millis(380);
     pub const RATE: Duration = Duration::from_millis(105);
+    pub const FAST: Duration = Duration::from_millis(55);
+    /// Repeats before going faster, a bit over a second.
+    pub const SLOW: u32 = 10;
 
     pub fn update(&mut self, dir: Option<Nav>, now: Instant) -> Option<Nav> {
         match (dir, self.held) {
@@ -91,15 +95,15 @@ impl Repeat {
                 self.held = None;
                 None
             }
-            (Some(d), Some((h, next))) if h == d => {
+            (Some(d), Some((h, next, n))) if h == d => {
                 if now < next {
                     return None;
                 }
-                self.held = Some((d, now + Self::RATE));
+                self.held = Some((d, now + if n < Self::SLOW { Self::RATE } else { Self::FAST }, n + 1));
                 Some(d)
             }
             (Some(d), _) => {
-                self.held = Some((d, now + Self::DELAY));
+                self.held = Some((d, now + Self::DELAY, 0));
                 Some(d)
             }
         }
@@ -123,6 +127,8 @@ pub struct PadFrame {
     pub right: (f32, f32),
     /// Start has just been held for a second.
     pub start_held: bool,
+    /// A was let go.
+    pub select_up: bool,
 }
 
 const START_HOLD: Duration = Duration::from_millis(1000);
@@ -157,6 +163,7 @@ impl Pad {
                     None => {}
                 },
                 EventType::ButtonReleased(b, _) => {
+                    f.select_up |= b == Button::South;
                     if let Some(n) = button_to_nav(b) {
                         self.dpad.retain(|d| *d != n);
                     }

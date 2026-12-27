@@ -71,6 +71,10 @@ impl Osk {
         rows
     }
 
+    pub fn at_right_edge(&self) -> bool {
+        self.col + 1 == self.rows()[self.row].len()
+    }
+
     fn centre(row: &[Key], col: usize) -> f32 {
         row[..col].iter().map(Key::width).sum::<f32>() + row[col].width() / 2.
     }

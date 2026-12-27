@@ -3,7 +3,7 @@
 
 use crate::{
     apps::Item,
-    data::{AppEntry, AppKind, Bookmark, Download, Game, Prefs, Store},
+    data::{AppEntry, AppKind, Bookmark, Download, Game, Prefs, Sort, Store},
     own,
     input::Nav,
     launch::Power,
@@ -35,8 +35,6 @@ pub enum Filter {
     Favourites,
     Hidden,
     Search,
-    /// Not a list: the button for adding a game that has no launcher.
-    Add,
 }
 
 impl Filter {
@@ -51,10 +49,23 @@ impl Filter {
             Filter::Favourites => "Favourites",
             Filter::Hidden => "Hidden",
             Filter::Search => "Search",
-            Filter::Add => "+ Add game",
         }
     }
 }
+
+/// One button in the row above the library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    Search,
+    /// Takes effect as soon as the cursor is on it.
+    Show(Filter),
+    Sort,
+    /// Adds a game that has no launcher.
+    Add,
+}
+
+/// What an empty home screen offers.
+pub const START: [Option<Store>; 4] = [Some(Store::Steam), Some(Store::Epic), Some(Store::Gog), None];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -91,15 +102,52 @@ pub enum GameAct {
     Remove,
 }
 
-pub const POWER_ITEMS: [&str; 5] = ["Return to Couch", "Sleep", "Restart", "Shut down", "Exit Couch"];
+impl GameAct {
+    pub fn icon(self, label: &str) -> &'static str {
+        match self {
+            GameAct::Play => "play",
+            GameAct::Install => "download",
+            GameAct::Pause => if label.starts_with("Pause") { "pause" } else { "download" },
+            GameAct::Favourite => "star",
+            GameAct::Hide => if label.starts_with("Hide") { "hide" } else { "show" },
+            GameAct::StorePage => "bag",
+            GameAct::Rename => "edit",
+            GameAct::Remove => "bin",
+        }
+    }
+}
+
+pub const POWER_ITEMS: [(&str, &str); 5] =
+    [("back", "Return to Couch"), ("moon", "Sleep"), ("restart", "Restart"), ("power", "Shut down"), ("exit", "Exit Couch")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppAct {
     Open,
+    First,
     Controls,
     Tv,
     Rename,
     Remove,
+}
+
+impl AppAct {
+    pub fn icon(self) -> &'static str {
+        ["play", "front", "pad", "tv", "edit", "bin"][self as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteAct {
+    Open,
+    First,
+    Rename,
+    Remove,
+}
+
+impl SiteAct {
+    pub fn icon(self) -> &'static str {
+        ["globe", "front", "edit", "bin"][self as usize]
+    }
 }
 
 /// What the on-screen keyboard is asking for.
@@ -113,6 +161,8 @@ pub enum Entry {
     /// A program chosen to be added as a game.
     GameName(PathBuf),
     RenameGame(String),
+    /// A bookmark, by its address.
+    RenameSite(String),
 }
 
 /// What a file list is for.
@@ -130,6 +180,7 @@ pub enum Ask {
     SignOut(Store),
     RemoveApp(String),
     RemoveGame(String),
+    RemoveSite(String),
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +194,8 @@ pub enum Modal {
     Search { osk: Osk },
     Entry { osk: Osk, text: String, what: Entry },
     App { id: String, sel: usize },
+    /// A bookmark, by its address.
+    Site { url: String, sel: usize },
     /// Choosing a file. No folder means the list of places to start from; no items, still reading.
     Files { pick: Pick, dir: Option<PathBuf>, items: Option<Vec<Item>>, sel: usize },
     Info { title: String, text: String },
@@ -179,10 +232,12 @@ pub enum Effect {
     Quit,
 }
 
-pub const COLS: usize = 7;
+/// How many results the search screen lists beside the keyboard.
+pub const FOUND: usize = 7;
+pub const COLS: usize = 8;
 pub const WEB_COLS: usize = 4;
 pub const APP_COLS: usize = 6;
-/// Tiles before the apps themselves.
+/// Tiles after the apps themselves.
 pub const APP_ADD: &[&str] = if cfg!(windows) { &["Add web app", "Add Android app", "Add Store app"] } else { &["Add web app", "Add Android app"] };
 
 pub struct Core {
@@ -195,12 +250,15 @@ pub struct Core {
     pub row: usize,
     pub cols: Vec<usize>,
     pub filter: Filter,
+    /// The button under the cursor in the row above the library.
+    pub chip: Chip,
     pub on_filters: bool,
     pub list: Vec<usize>,
     pub sel: usize,
     pub query: String,
     pub web: usize,
     pub app: usize,
+    pub start: usize,
     pub setting: usize,
     pub modal: Option<Modal>,
     /// Steam downloads Couch started, by game id.
@@ -210,21 +268,30 @@ pub struct Core {
 impl Core {
     pub fn new(games: Vec<Game>, prefs: Prefs, signed_in: Vec<Store>) -> Self {
         let mut c = Core {
-            games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: Filter::All,
-            on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, app: 0, setting: 0, modal: None,
+            games, prefs, signed_in, tab: Tab::Home, on_tabs: false, rows: vec![], row: 0, cols: vec![], filter: Filter::All, chip: Chip::Show(Filter::All),
+            on_filters: false, list: vec![], sel: 0, query: String::new(), web: 0, app: 0, start: 0, setting: 0, modal: None,
             downloads: HashMap::new(),
         };
         c.show_added();
         c
     }
 
-    /// The filters worth showing: some stores only once they have games.
-    pub fn filters(&self) -> Vec<Filter> {
-        let mut v = vec![Filter::All, Filter::Installed];
+    /// The buttons worth showing: some stores only once they have games, and hidden games only if there are any.
+    pub fn chips(&self) -> Vec<Chip> {
+        let mut v = vec![Chip::Search, Chip::Show(Filter::All), Chip::Show(Filter::Installed)];
         let has = |s: &Store| Store::ACCOUNTS.contains(s) || self.games.iter().any(|g| g.store == *s);
-        v.extend(Store::ALL.into_iter().filter(has).map(Filter::Store));
-        v.extend([Filter::Favourites, Filter::Hidden, Filter::Search, Filter::Add]);
+        v.extend(Store::ALL.into_iter().filter(has).map(|s| Chip::Show(Filter::Store(s))));
+        v.push(Chip::Show(Filter::Favourites));
+        if self.games.iter().any(|g| self.prefs.hidden.contains(&g.id())) {
+            v.push(Chip::Show(Filter::Hidden));
+        }
+        v.extend([Chip::Sort, Chip::Add]);
         v
+    }
+
+    /// The button that belongs to the current filter.
+    fn chip_of(f: Filter) -> Chip {
+        if f == Filter::Search { Chip::Search } else { Chip::Show(f) }
     }
 
     /// Puts the games the user added in the library, replacing what was there.
@@ -254,7 +321,8 @@ impl Core {
         self.games.iter().find(|g| g.id() == id)
     }
 
-    fn played(&self, g: &Game) -> u64 {
+    /// When a game was last played, by its store or by Couch; 0 if never.
+    pub fn played(&self, g: &Game) -> u64 {
         g.last_played.max(self.prefs.played.get(&g.id()).copied().unwrap_or(0))
     }
 
@@ -290,25 +358,42 @@ impl Core {
         ];
         let rows: Vec<_> = rows.into_iter().filter(|(_, v)| !v.is_empty()).collect();
 
-        if !self.filters().contains(&self.filter) {
+        let chips = self.chips();
+        if !chips.contains(&Self::chip_of(self.filter)) {
             self.filter = Filter::All;
         }
-        let q = self.query.trim().to_lowercase();
+        if !chips.contains(&self.chip) {
+            self.chip = Self::chip_of(self.filter);
+        }
+        let q = words(&self.query);
         self.list = (0..self.games.len())
             .filter(|&i| {
                 let (g, hidden) = (&self.games[i], self.is(&self.prefs.hidden, i));
                 match self.filter {
                     Filter::Hidden => hidden,
-                    Filter::Add => false,
                     _ if hidden => false,
                     Filter::All => true,
                     Filter::Installed => g.installed,
                     Filter::Store(s) => g.store == s,
                     Filter::Favourites => self.is(&self.prefs.favourites, i),
-                    Filter::Search => g.title.to_lowercase().contains(&q),
+                    Filter::Search => {
+                        let t = words(&g.title);
+                        q.split(' ').all(|w| t.contains(w))
+                    }
                 }
             })
             .collect();
+        // The games come in order of their names, which these sorts keep for equals.
+        let mut list = std::mem::take(&mut self.list);
+        let g = |i: usize| &self.games[i];
+        match self.prefs.sort {
+            // What starts with the words is most likely meant.
+            _ if self.filter == Filter::Search => list.sort_by_key(|&i| !words(&g(i).title).starts_with(&q)),
+            Sort::Name => {}
+            Sort::Recent => list.sort_by_key(|&i| std::cmp::Reverse(self.played(g(i)))),
+            Sort::Played => list.sort_by_key(|&i| std::cmp::Reverse(g(i).minutes)),
+        }
+        self.list = list;
         self.rows = rows;
         self.cols.resize(self.rows.len(), 0);
         for (c, (_, r)) in self.cols.iter_mut().zip(&self.rows) {
@@ -335,6 +420,10 @@ impl Core {
 
     pub fn set_filter(&mut self, f: Filter) {
         self.filter = f;
+        self.chip = Self::chip_of(f);
+        if f != Filter::Search {
+            self.query.clear();
+        }
         self.sel = 0;
         self.list.clear(); // the old position has no meaning in the new list
         self.rebuild();
@@ -367,6 +456,41 @@ impl Core {
         v
     }
 
+    /// Opens what can be done with the item under the cursor, if there is one.
+    fn options(&mut self) -> bool {
+        if self.on_tabs || self.modal.is_some() {
+            return false;
+        }
+        self.modal = match self.tab {
+            Tab::Home => self.focused().map(|g| Modal::Game { id: g.id(), sel: 0 }),
+            Tab::Library if !self.on_filters => self.focused().map(|g| Modal::Game { id: g.id(), sel: 0 }),
+            Tab::Apps => self.prefs.apps.get(self.app).map(|a| Modal::App { id: a.id.clone(), sel: 0 }),
+            Tab::Web => self.web.checked_sub(1).and_then(|i| self.prefs.bookmarks.get(i)).map(|b| Modal::Site { url: b.url.clone(), sel: 0 }),
+            _ => None,
+        };
+        self.modal.is_some()
+    }
+
+    /// Whether Up would leave the current list for the filters or tabs.
+    pub fn at_top(&self) -> bool {
+        self.modal.is_none() && (self.on_tabs || self.on_filters || match self.tab {
+            Tab::Home => self.row == 0,
+            Tab::Library => self.sel < COLS,
+            Tab::Apps => self.app < APP_COLS,
+            Tab::Web => self.web < WEB_COLS,
+            Tab::Settings => self.setting == 0,
+        })
+    }
+
+    /// Whether holding OK does something else here than pressing it.
+    pub fn holds(&self) -> bool {
+        self.modal.is_none() && !self.on_tabs && match self.tab {
+            Tab::Apps => self.app < self.prefs.apps.len(),
+            Tab::Web => (1..=self.prefs.bookmarks.len()).contains(&self.web),
+            _ => false,
+        }
+    }
+
     pub fn nav(&mut self, n: Nav) -> Vec<Effect> {
         if self.modal.is_some() {
             return self.nav_modal(n);
@@ -378,7 +502,9 @@ impl Core {
                 return vec![];
             }
             Nav::Menu => {
-                self.modal = Some(Modal::Power { sel: 0 });
+                if !self.options() {
+                    self.modal = Some(Modal::Power { sel: 0 });
+                }
                 return vec![];
             }
             Nav::Y => {
@@ -392,7 +518,11 @@ impl Core {
             match n {
                 Nav::Left if t > 0 => self.set_tab(Tab::ALL[t - 1]),
                 Nav::Right if t + 1 < Tab::ALL.len() => self.set_tab(Tab::ALL[t + 1]),
-                Nav::Down | Nav::Select => self.on_tabs = false,
+                Nav::Down | Nav::Select => {
+                    self.on_tabs = false;
+                    // Down goes to what is below, the filters; OK goes straight to the games.
+                    self.on_filters = self.tab == Tab::Library && (n == Nav::Down || self.list.is_empty());
+                }
                 Nav::Back => self.modal = Some(Modal::Power { sel: 0 }),
                 _ => {}
             }
@@ -438,7 +568,14 @@ impl Core {
     fn nav_home(&mut self, n: Nav) -> Vec<Effect> {
         if self.rows.is_empty() {
             match n {
-                Nav::Select => self.set_tab(Tab::Settings),
+                Nav::Left => self.start = self.start.saturating_sub(1),
+                Nav::Right => self.start = (self.start + 1).min(START.len() - 1),
+                Nav::Select => {
+                    return match START[self.start] {
+                        Some(s) => self.account(s),
+                        None => self.pick(Pick::Game),
+                    };
+                }
                 Nav::Up => self.on_tabs = true,
                 _ => {}
             }
@@ -461,19 +598,32 @@ impl Core {
 
     fn nav_library(&mut self, n: Nav) -> Vec<Effect> {
         if self.on_filters {
-            let all = self.filters();
-            let at = all.iter().position(|f| *f == self.filter).unwrap_or(0);
-            match n {
-                Nav::Left if at > 0 => self.set_filter(all[at - 1]),
-                Nav::Right if at + 1 < all.len() => self.set_filter(all[at + 1]),
-                Nav::Up => self.on_tabs = true,
-                Nav::Select if self.filter == Filter::Search => self.open_search(),
-                Nav::Select if self.filter == Filter::Add => return self.pick(Pick::Game),
-                Nav::Down | Nav::Select => self.on_filters = self.list.is_empty(),
+            let all = self.chips();
+            let at = all.iter().position(|c| *c == self.chip).unwrap_or(0);
+            match (n, self.chip) {
+                (Nav::Left | Nav::Right, _) => {
+                    let to = if n == Nav::Left { at.saturating_sub(1) } else { (at + 1).min(all.len() - 1) };
+                    self.chip = all[to];
+                    if let Chip::Show(f) = self.chip
+                        && f != self.filter
+                    {
+                        self.set_filter(f);
+                    }
+                    self.on_filters = true;
+                }
+                (Nav::Up, _) => self.on_tabs = true,
+                (Nav::Select, Chip::Search) => self.open_search(),
+                (Nav::Select, Chip::Add) => return self.pick(Pick::Game),
+                (Nav::Select, Chip::Sort) => {
+                    self.prefs.sort = self.prefs.sort.next();
+                    self.sel = 0;
+                    self.list.clear();
+                    self.rebuild();
+                    self.on_filters = true;
+                    return vec![Effect::SavePrefs];
+                }
+                (Nav::Down | Nav::Select, _) => self.on_filters = self.list.is_empty(),
                 _ => {}
-            }
-            if matches!(n, Nav::Left | Nav::Right) {
-                self.on_filters = true;
             }
             return vec![];
         }
@@ -481,7 +631,10 @@ impl Core {
         match n {
             Nav::Left => self.sel = self.sel.saturating_sub(1),
             Nav::Right => self.sel = (self.sel + 1).min(last),
-            Nav::Up if self.sel < COLS => self.on_filters = true,
+            Nav::Up if self.sel < COLS => {
+                self.on_filters = true;
+                self.chip = Self::chip_of(self.filter);
+            }
             Nav::Up => self.sel -= COLS,
             // From the last full row, drop onto the end of a shorter final row.
             Nav::Down if self.sel / COLS < last / COLS => self.sel = (self.sel + COLS).min(last),
@@ -505,6 +658,7 @@ impl Core {
                 self.ask(Entry::Browse, "");
             }
             Nav::Select => return vec![Effect::Browse(self.prefs.bookmarks[self.web - 1].url.clone())],
+            Nav::X => drop(self.options()),
             _ => {}
         }
         vec![]
@@ -526,18 +680,20 @@ impl Core {
     fn nav_apps(&mut self, n: Nav) -> Vec<Effect> {
         let last = self.prefs.apps.len() + APP_ADD.len() - 1;
         self.app = self.app.min(last);
-        let chosen = self.app.checked_sub(APP_ADD.len()).map(|i| self.prefs.apps[i].id.clone());
+        let chosen = self.prefs.apps.get(self.app).map(|a| a.id.clone());
         match (n, chosen) {
             (Nav::Left, _) => self.app = self.app.saturating_sub(1),
             (Nav::Right, _) => self.app = (self.app + 1).min(last),
             (Nav::Up, _) if self.app < APP_COLS => self.on_tabs = true,
             (Nav::Up, _) => self.app -= APP_COLS,
             (Nav::Down, _) if self.app / APP_COLS < last / APP_COLS => self.app = (self.app + APP_COLS).min(last),
-            (Nav::Select, None) if self.app == 0 => self.ask(Entry::AppAddress, ""),
-            (Nav::Select, None) if self.app == 1 => return vec![Effect::PickApk],
-            (Nav::Select, None) => return self.pick(Pick::StoreApp),
-            (Nav::Select, Some(id)) => self.modal = Some(Modal::App { id, sel: 0 }),
-            (Nav::X, Some(id)) => return vec![Effect::OpenApp(id)],
+            (Nav::Select, None) => match self.app - self.prefs.apps.len() {
+                0 => self.ask(Entry::AppAddress, ""),
+                1 => return vec![Effect::PickApk],
+                _ => return self.pick(Pick::StoreApp),
+            },
+            (Nav::Select, Some(id)) => return vec![Effect::OpenApp(id)],
+            (Nav::X, Some(_)) => drop(self.options()),
             _ => {}
         }
         vec![]
@@ -546,6 +702,9 @@ impl Core {
     pub fn app_actions(&self, id: &str) -> Vec<(AppAct, String)> {
         let Some(a) = self.find_app(id) else { return vec![] };
         let mut v = vec![(AppAct::Open, "Open".to_string())];
+        if self.prefs.apps.first() != Some(a) {
+            v.push((AppAct::First, "Move to the front".into()));
+        }
         if let AppKind::Web { controls, tv, .. } = &a.kind {
             v.push((AppAct::Controls, format!("Controls: {}", controls.name())));
             v.push((AppAct::Tv, format!("Ask for the TV version: {}", if *tv { "On" } else { "Off" })));
@@ -558,6 +717,13 @@ impl Core {
         let Some(a) = self.prefs.apps.iter_mut().find(|a| a.id == id) else { return false };
         match (act, &mut a.kind) {
             (AppAct::Open, _) => fx.push(Effect::OpenApp(id.into())),
+            (AppAct::First, _) => {
+                if let Some(i) = self.prefs.apps.iter().position(|a| a.id == id) {
+                    self.prefs.apps[..=i].rotate_right(1);
+                    self.app = 0;
+                    fx.push(Effect::SavePrefs);
+                }
+            }
             (AppAct::Controls, AppKind::Web { controls, .. }) => {
                 *controls = controls.next();
                 fx.push(Effect::SavePrefs);
@@ -578,6 +744,33 @@ impl Core {
         false
     }
 
+    pub fn site_actions(&self, url: &str) -> Vec<(SiteAct, &'static str)> {
+        let Some(i) = self.prefs.bookmarks.iter().position(|b| b.url == url) else { return vec![] };
+        let mut v = vec![(SiteAct::Open, "Open")];
+        if i > 0 {
+            v.push((SiteAct::First, "Move to the front"));
+        }
+        v.extend([(SiteAct::Rename, "Rename"), (SiteAct::Remove, "Remove")]);
+        v
+    }
+
+    fn site_act(&mut self, url: &str, act: SiteAct, fx: &mut Vec<Effect>) {
+        let Some(i) = self.prefs.bookmarks.iter().position(|b| b.url == url) else { return };
+        match act {
+            SiteAct::Open => fx.push(Effect::Browse(url.into())),
+            SiteAct::First => {
+                self.prefs.bookmarks[..=i].rotate_right(1);
+                self.web = 1;
+                fx.push(Effect::SavePrefs);
+            }
+            SiteAct::Rename => {
+                let title = self.prefs.bookmarks[i].title.clone();
+                self.ask(Entry::RenameSite(url.into()), &title);
+            }
+            SiteAct::Remove => self.modal = Some(Modal::Confirm { ask: Ask::RemoveSite(url.into()), yes: false }),
+        }
+    }
+
     /// Adds an app, or replaces one with the same id, and moves the cursor to it.
     pub fn add_app(&mut self, mut a: AppEntry) {
         let i = match self.prefs.apps.iter().position(|x| x.id == a.id) {
@@ -591,7 +784,7 @@ impl Core {
                 self.prefs.apps.len() - 1
             }
         };
-        self.app = i + APP_ADD.len();
+        self.app = i;
     }
 
     /// The answer to `Effect::List`.
@@ -604,21 +797,25 @@ impl Core {
         }
     }
 
+    /// Signs in to a store, or asks whether to sign out.
+    fn account(&mut self, s: Store) -> Vec<Effect> {
+        if self.signed_in.contains(&s) {
+            self.modal = Some(Modal::Confirm { ask: Ask::SignOut(s), yes: false });
+            return vec![];
+        }
+        if s == Store::Steam {
+            self.modal = Some(Modal::SteamQr { url: None });
+        }
+        vec![Effect::SignIn(s)]
+    }
+
     fn nav_settings(&mut self, n: Nav) -> Vec<Effect> {
         match n {
             Nav::Up if self.setting == 0 => self.on_tabs = true,
             Nav::Up => self.setting -= 1,
             Nav::Down => self.setting = (self.setting + 1).min(Setting::ALL.len() - 1),
             Nav::Select => match Setting::ALL[self.setting] {
-                Setting::Account(s) if self.signed_in.contains(&s) => {
-                    self.modal = Some(Modal::Confirm { ask: Ask::SignOut(s), yes: false });
-                }
-                Setting::Account(s) => {
-                    if s == Store::Steam {
-                        self.modal = Some(Modal::SteamQr { url: None });
-                    }
-                    return vec![Effect::SignIn(s)];
-                }
+                Setting::Account(s) => return self.account(s),
                 Setting::Refresh => return vec![Effect::Refresh],
                 Setting::Video => return vec![Effect::AboutVideo],
                 Setting::Autostart => return vec![Effect::ToggleAutostart],
@@ -727,6 +924,11 @@ impl Core {
                                 }
                                 self.app = self.app.min(self.prefs.apps.len() + APP_ADD.len() - 1);
                             }
+                            Ask::RemoveSite(url) => {
+                                self.prefs.bookmarks.retain(|b| b.url != *url);
+                                self.web = self.web.min(self.prefs.bookmarks.len());
+                                fx.push(Effect::SavePrefs);
+                            }
                         }
                     }
                     false
@@ -738,6 +940,10 @@ impl Core {
                     fx.push(Effect::CancelSteam);
                 }
                 n != Nav::Back
+            }
+            // The results are to the right of the keyboard.
+            Modal::Search { osk } if n == Nav::Right && osk.at_right_edge() && !self.list.is_empty() && !self.query.trim().is_empty() => {
+                self.typed_search(&Out::Done)
             }
             Modal::Search { osk } => {
                 let out = osk.nav(n);
@@ -753,6 +959,18 @@ impl Core {
                 match (n, acts.get(*sel)) {
                     (Nav::Back, _) | (_, None) => false,
                     (Nav::Select, Some((act, _))) => self.app_act(id, *act, &mut fx),
+                    _ => true,
+                }
+            }
+            Modal::Site { url, sel } => {
+                let acts = self.site_actions(url);
+                step(sel, acts.len());
+                match (n, acts.get(*sel)) {
+                    (Nav::Back, _) | (_, None) => false,
+                    (Nav::Select, Some((act, _))) => {
+                        self.site_act(url, *act, &mut fx);
+                        false
+                    }
                     _ => true,
                 }
             }
@@ -812,6 +1030,9 @@ impl Core {
             Out::Text(t) => self.query.push_str(t),
             Out::Backspace => drop(self.query.pop()),
             Out::Done | Out::Cancel => {
+                if self.query.trim().is_empty() {
+                    self.set_filter(Filter::All);
+                }
                 self.on_filters = self.list.is_empty();
                 return false;
             }
@@ -864,6 +1085,16 @@ impl Core {
                         g.title = name.into();
                         self.show_added();
                         fx.extend([Effect::SavePrefs, Effect::FindArt(id.clone())]);
+                    }
+                    return false;
+                }
+                Entry::RenameSite(url) => {
+                    let name = text.trim();
+                    if let Some(b) = self.prefs.bookmarks.iter_mut().find(|b| b.url == *url)
+                        && !name.is_empty()
+                    {
+                        b.title = name.into();
+                        fx.push(Effect::SavePrefs);
                     }
                     return false;
                 }
@@ -969,6 +1200,30 @@ impl Core {
 }
 
 /// An address as typed becomes a URL; anything else becomes a web search.
+/// A title or search in its plainest form: "The Witcher® 3: Wild Hunt" is "the witcher 3 wild hunt".
+fn words(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        let c = match c {
+            'à'..='å' => 'a',
+            'ç' => 'c',
+            'è'..='ë' => 'e',
+            'ì'..='ï' => 'i',
+            'ñ' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' => 'o',
+            'ù'..='ü' | 'ū' => 'u',
+            '\'' | '’' | '®' | '™' | '©' => continue,
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        };
+        if c != ' ' || !(out.is_empty() || out.ends_with(' ')) {
+            out.push(c);
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 pub fn to_url(text: &str) -> Option<String> {
     let t = text.trim();
     if t.is_empty() {
@@ -1073,11 +1328,13 @@ mod tests {
         let mut c = core();
         press(&mut c, &[Up, Right]);
         assert_eq!((c.tab, c.on_tabs), (Tab::Library, true));
-        press(&mut c, &[Down, Up, Right, Right, Right, Right, Right, Right, Right]);
-        assert_eq!(c.filter, Filter::Search);
+        press(&mut c, &[Down]);
+        assert!(c.on_filters, "the filters are what is below the tabs");
+        press(&mut c, &[Left]);
+        assert_eq!((c.chip, c.filter, c.list.len()), (Chip::Search, Filter::All, 26), "passing a button changes nothing");
         press(&mut c, &[Select]);
         assert!(c.typing());
-        press(&mut c, &[Back, Back, Right, Down, Select]);
+        press(&mut c, &[Back, Back, Right, Down, Right, Select]);
         assert!(matches!(c.modal, Some(Modal::Entry { what: Entry::AppAddress, .. })));
         press(&mut c, &[Back, Up, Right, Down, Select]);
         assert!(matches!(c.modal, Some(Modal::Entry { what: Entry::Browse, .. })), "{:?} {:?}", c.tab, c.modal);
@@ -1091,7 +1348,7 @@ mod tests {
     #[test]
     fn shutdown_needs_a_deliberate_yes() {
         let mut c = core();
-        assert_eq!(press(&mut c, &[Menu, Down, Down, Down, Select, Select]), []);
+        assert_eq!(press(&mut c, &[Back, Back, Down, Down, Down, Select, Select]), []);
         assert!(c.modal.is_none());
         let fx = press(&mut c, &[Menu, Down, Down, Down, Select, Right, Select]);
         assert_eq!(fx, [Effect::Power(Power::ShutDown)]);
@@ -1119,16 +1376,89 @@ mod tests {
             c.typed(Out::Text(t.into()));
         }
         let names: Vec<_> = c.list.iter().map(|&i| c.games[i].title.as_str()).collect();
-        assert_eq!(names, ["Hollow Meridian", "Lowtide"]);
+        assert_eq!(names, ["Lowtide", "Hollow Meridian"]);
         c.typed(Out::Done);
         assert!(!c.on_filters && c.modal.is_none());
+        // Leaving without a word shows everything again.
+        press(&mut c, &[Y, Back]);
+        assert_eq!((c.filter, c.list.len()), (Filter::All, 26));
+    }
+
+    #[test]
+    fn search_forgives() {
+        let titles = ["The Witcher® 3: Wild Hunt", "Pokémon Quest", "Baldur's Gate 3", "Gate of Hunters"];
+        let mut c = Core::new(titles.iter().enumerate().map(|(i, t)| Game::new(Store::Steam, i.to_string(), *t)).collect(), Prefs::default(), vec![]);
+        let mut find = |q: &str| {
+            c.nav(Y);
+            c.typed(Out::Text(q.into()));
+            c.modal = None;
+            c.list.iter().map(|&i| c.games[i].title.as_str().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(find("witcher 3"), [titles[0]]);
+        assert_eq!(find("hunt the"), [titles[0]]);
+        assert_eq!(find("POKEMON "), [titles[1]]);
+        assert_eq!(find("baldurs"), [titles[2]]);
+        assert_eq!(find("gate"), [titles[3], titles[2]], "titles that start with it come first");
+    }
+
+    #[test]
+    fn right_from_the_keyboard_goes_to_the_results() {
+        let mut c = core();
+        c.nav(Y);
+        press(&mut c, &[Left]);
+        press(&mut c, &[Right]);
+        assert!(c.typing(), "nothing typed yet");
+        c.typed(Out::Text("low".into()));
+        press(&mut c, &[Left, Right]);
+        assert!(!c.typing() && !c.on_filters);
+        assert_eq!(c.focused().unwrap().title, "Lowtide");
+    }
+
+    #[test]
+    fn sorts_the_library() {
+        let mut c = core();
+        c.set_tab(Tab::Library);
+        c.chip = Chip::Sort;
+        c.on_filters = true;
+        assert_eq!(c.nav(Select), [Effect::SavePrefs]);
+        let t: Vec<u64> = c.list.iter().map(|&i| c.played(&c.games[i])).collect();
+        assert!(c.prefs.sort == Sort::Recent && c.on_filters && t.is_sorted_by(|a, b| a >= b));
+        c.nav(Select);
+        let t: Vec<u64> = c.list.iter().map(|&i| c.games[i].minutes).collect();
+        assert!(c.prefs.sort == Sort::Played && t.is_sorted_by(|a, b| a >= b));
+        c.nav(Select);
+        assert_eq!((c.prefs.sort, c.list[0]), (Sort::Name, 0));
+    }
+
+    #[test]
+    fn a_first_start_leads_somewhere() {
+        let mut c = Core::new(vec![], Prefs::default(), vec![]);
+        assert_eq!(press(&mut c, &[Right, Select]), [Effect::SignIn(Store::Epic)]);
+        assert_eq!(press(&mut c, &[Right, Right, Right, Select]), [Effect::List(Pick::Game, None)]);
+    }
+
+    #[test]
+    fn sites_can_be_moved_and_removed() {
+        let mut c = core();
+        c.set_tab(Tab::Web);
+        assert!(!c.holds());
+        press(&mut c, &[Right, Right]);
+        assert!(c.holds());
+        assert_eq!(press(&mut c, &[Menu, Down, Select]), [Effect::SavePrefs]);
+        assert_eq!((c.prefs.bookmarks[0].title.as_str(), c.web), ("Twitch", 1));
+        press(&mut c, &[Menu, Down, Select]);
+        c.typed(Out::Text("!".into()));
+        c.typed(Out::Done);
+        assert_eq!(c.prefs.bookmarks[0].title, "Twitch!");
+        assert_eq!(press(&mut c, &[Menu, Down, Down, Select, Right, Select]), [Effect::SavePrefs]);
+        assert_eq!((c.prefs.bookmarks.len(), c.prefs.bookmarks[0].title.as_str()), (5, "YouTube"));
     }
 
     #[test]
     fn grid_edges() {
         let mut c = core();
         c.set_tab(Tab::Library);
-        c.sel = 20; // end of the last full row; the final row has 5
+        c.sel = 23; // end of the last full row; the final row has 2
         c.nav(Down);
         assert_eq!(c.sel, 25);
         c.nav(Down);
@@ -1172,7 +1502,8 @@ mod tests {
     fn adds_changes_and_removes_a_web_app() {
         let mut c = core();
         c.set_tab(Tab::Apps);
-        c.nav(Select);
+        assert_eq!(c.nav(Select), [Effect::OpenApp("youtube-tv".into())], "one press opens an app");
+        press(&mut c, &[Right, Select]);
         c.typed(Out::Text("not an address".into()));
         assert!(matches!(c.typed(Out::Done)[..], [Effect::Say(_)]) && c.modal.is_some());
         press(&mut c, &[Back, Select]);
@@ -1180,8 +1511,9 @@ mod tests {
         assert_eq!(c.typed(Out::Done), []);
         assert!(matches!(&c.modal, Some(Modal::Entry { text, .. }) if text == "Plex"));
         assert_eq!(c.typed(Out::Done), [Effect::SavePrefs, Effect::FetchIcon("web-1".into())]);
-        assert_eq!(c.nav(X), [Effect::OpenApp("web-1".into())]);
-        press(&mut c, &[Select, Down, Select, Down, Select]);
+        assert_eq!(c.nav(Select), [Effect::OpenApp("web-1".into())]);
+        assert!(c.holds());
+        press(&mut c, &[Menu, Down, Down, Select, Down, Select]);
         let web = AppKind::Web { url: "https://www.plex.tv/web".into(), controls: crate::data::Controls::Keys, tv: true };
         assert_eq!(c.find_app("web-1").unwrap().kind, web);
         // Rename, then remove. Removing asks first and starts on "Cancel".
@@ -1189,9 +1521,9 @@ mod tests {
         c.typed(Out::Text("!".into()));
         c.typed(Out::Done);
         assert_eq!(c.find_app("web-1").unwrap().name, "Plex!");
-        press(&mut c, &[Select, Down, Down, Down, Down, Select, Select]);
+        press(&mut c, &[Menu, Down, Down, Down, Down, Down, Select, Select]);
         assert!(c.find_app("web-1").is_some());
-        let fx = press(&mut c, &[Select, Down, Down, Down, Down, Select, Right, Select]);
+        let fx = press(&mut c, &[X, Down, Down, Down, Down, Down, Select, Right, Select]);
         assert!(matches!(&fx[..], [Effect::SavePrefs, Effect::RemoveApp(a)] if a.name == "Plex!"));
         assert!(c.find_app("web-1").is_none() && c.app < c.prefs.apps.len() + APP_ADD.len());
     }
@@ -1200,7 +1532,7 @@ mod tests {
     fn chooses_an_apk() {
         let mut c = core();
         c.set_tab(Tab::Apps);
-        assert_eq!(press(&mut c, &[Right, Select]), [Effect::PickApk]);
+        assert_eq!(press(&mut c, &[Right, Right, Select]), [Effect::PickApk]);
         c.modal = Some(Modal::Files { pick: Pick::Apk, dir: None, items: None, sel: 0 });
         assert_eq!(c.nav(Select), [], "nothing to choose while reading");
         let item = |n: &str, folder| Item { name: n.into(), path: PathBuf::from("/couch-test").join(n), folder };
@@ -1218,10 +1550,10 @@ mod tests {
     fn adds_renames_and_removes_an_own_game() {
         let mut c = core();
         c.set_tab(Tab::Library);
-        assert!(!c.filters().contains(&Filter::Store(Store::Other)));
+        assert!(!c.chips().contains(&Chip::Show(Filter::Store(Store::Other))));
         press(&mut c, &[Up]);
         press(&mut c, &[Right; 12]);
-        assert_eq!((c.filter, c.list.len()), (Filter::Add, 0));
+        assert_eq!((c.chip, c.filter), (Chip::Add, Filter::Favourites));
         assert_eq!(c.nav(Select), [Effect::List(Pick::Game, None)]);
         let file = |p: &str| vec![Item { name: "game.exe".into(), path: p.into(), folder: false }];
         c.listed(Pick::Apk, None, file("/wrong/list.apk"));
@@ -1256,7 +1588,7 @@ mod tests {
         c.listed(Pick::StoreApp, None, vec![Item { name: "Netflix".into(), path: "Net.Flix_1!App".into(), folder: false }]);
         let id = "Net.Flix_1!App".to_string();
         assert_eq!(c.nav(Select), [Effect::SavePrefs, Effect::FetchIcon(id.clone())]);
-        assert_eq!(c.nav(X), [Effect::OpenApp(id)]);
+        assert_eq!(c.nav(Select), [Effect::OpenApp(id)]);
     }
 
     #[test]

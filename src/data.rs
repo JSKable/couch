@@ -173,6 +173,25 @@ pub struct AppEntry {
     pub kind: AppKind,
 }
 
+/// The order of the games in the library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    #[default]
+    Name,
+    Recent,
+    Played,
+}
+
+impl Sort {
+    pub fn name(self) -> &'static str {
+        ["A to Z", "Last played", "Most played"][self as usize]
+    }
+    pub fn next(self) -> Self {
+        [Sort::Recent, Sort::Played, Sort::Name][self as usize]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -184,6 +203,7 @@ pub struct Prefs {
     pub games: Vec<Game>,
     /// When Couch last started a game, by game id.
     pub played: HashMap<String, u64>,
+    pub sort: Sort,
 }
 
 impl Default for Prefs {
@@ -194,6 +214,7 @@ impl Default for Prefs {
             hidden: Default::default(),
             played: Default::default(),
             games: Default::default(),
+            sort: Default::default(),
             apps: vec![AppEntry {
                 id: "youtube-tv".into(),
                 name: "YouTube".into(),

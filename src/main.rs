@@ -5,6 +5,7 @@ mod art;
 mod browser;
 mod core;
 mod data;
+mod icons;
 mod input;
 mod launch;
 mod osk;

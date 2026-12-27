@@ -56,7 +56,7 @@ function Ran($name) {
   foreach ($n in 1..30) { if (Test-Path $f) { break }; Start-Sleep -Milliseconds 500 }
   $ok = Test-Path $f
   Write-Host "${name}: started=$ok in $(if ($ok) { Get-Content $f })"
-  Start-Sleep 4 # Couch ignores buttons for a moment after starting something
+  Start-Sleep 7 # the "Starting" screen takes no buttons but Back
   [U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
   $ok
 }
@@ -66,10 +66,11 @@ foreach ($n in 1..60) { if ((Get-Content "$env:COUCH_DATA\library.json" -Raw -Er
 Start-Sleep 2; Shot store-1-home
 Key $ok; Shot store-2-game
 Key $ok; $game = Ran TestGame
-Key $back, $right, $right, $down, $right, $right, $ok; Start-Sleep 5; Shot store-3-apps
+Key $back, $right, $right, $down, $right, $right, $right, $ok; Start-Sleep 5; Shot store-3-apps
 Key $ok; Start-Sleep 3; Shot store-4-app-added
-Key $ok, $ok; $app = Ran TestApp
-Key $back, $left, $down, $up, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right
+Key $ok 900; Start-Sleep 1; Shot store-4-app-options; Key $back
+Key $ok; Shot store-4-app-starting; $app = Ran TestApp
+Key $back, $left, $down, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right, $right
 Shot store-5-add
 Key $ok; Start-Sleep 2; Key $ok; Start-Sleep 3; Shot store-6-programs
 Key $ok; Start-Sleep 1; Key $down, $down, $down, $right, $right, $right, $right, $right; Shot store-7-name

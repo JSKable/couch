@@ -21,11 +21,12 @@ The games shown are made up (`couch --demo`). The web page is [Blender Studio](h
 | --- | --- | --- |
 | Move | D-pad or left stick | Arrows |
 | Select | A | OK / Enter |
+| Options of an app or site | X, or hold A | Hold OK, or Menu |
 | Back | B | Back / Esc |
-| Play straight away | X | |
-| Search | Y | `/`, or the Search filter in Library |
+| Play a game straight away | X | |
+| Search | Y | `/`, or Search in Library |
 | Switch tab | LB / RB | Up to the tabs, then left/right (or Page Up/Down) |
-| Power menu | Start | Menu / F10, or Back twice |
+| Power menu | Back twice, or Start on the tabs | Back twice, or Menu / F10 on the tabs |
 
 Everything can be reached with just arrows, OK and Back. The remote must reach the computer as a keyboard, as USB and
 Bluetooth remotes do. HDMI-CEC needs an adapter or driver that does this.
@@ -46,7 +47,10 @@ The on-screen keyboard opens by itself when you click a text box.
 
 ## Apps
 
-**Add web app** turns any website into a tile that opens without browser clutter. Its menu has:
+OK opens an app. Hold OK for its options: move it to the front, rename it or remove it. The sites in the Web tab work the
+same way.
+
+**Add web app** turns any website into a tile that opens without browser clutter. Its options also have:
 
 - **Controls: Pointer** for ordinary sites, **TV keys** for sites made for remotes (arrows, OK and Back go to the site), or
   **Game controller** for sites that read the controller themselves, such as cloud gaming. To leave, hold OK, or hold Start on
@@ -106,7 +110,7 @@ Couch hands games to the program that runs them:
 artwork, it looks up the names of the installed Store packages in Microsoft's public catalogue. Games that you own or could
 play with Game Pass but have not installed do not show up; install them in the Xbox app or the Store first.
 
-**Games without a launcher**: in Library, go right to **+ Add game**. Choose from the programs installed on the computer, or
+**Games without a launcher**: in Library, go right to **Add game**. Choose from the programs installed on the computer, or
 browse to the game's file: a program, shortcut or batch file on Windows; a program, script, AppImage, `.desktop` file or
 Windows `.exe` on Linux. If Steam sells a game with exactly that name, Couch uses its cover. Rename or remove the game in its
 menu; removing it never deletes the game.
